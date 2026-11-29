@@ -11,17 +11,24 @@
     "test:gym-reminders": "node tests/gym-reminders.cjs"
   },
   "dependencies": {
+    "@ai-sdk/google": "^4.0.128",
+    "@ai-sdk/openai": "^4.0.125",
+    "@ai-sdk/react": "^4.0.189",
     "@google/generative-ai": "^0.24.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@react-email/components": "^1.0.12",
     "@react-email/render": "^2.0.9",
     "@tursodatabase/serverless": "^1.4.0",
     "@vercel/blob": "^2.8.0",
+    "ai": "^7.0.184",
     "better-sqlite3": "^12.11.1",
     "clsx": "^2.1.1",
     "exceljs": "^4.4.0",
     "google-auth-library": "^11.0.2",
+    "inngest": "^4.27.0",
     "jose": "^6.2.12",
     "lucide-react": "^1.82.0",
+    "mem0ai": "^3.3.1",
     "next": "^16.3.3",
     "node-cron": "^4.2.1",
     "pdf-parse": "^2.4.5",
@@ -30,7 +37,8 @@
     "recharts": "^3.8.1",
     "resend": "^6.12.4",
     "tailwind-merge": "^3.7.1",
-    "xlsx": "^0.18.5"
+    "xlsx": "^0.18.5",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

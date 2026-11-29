@@ -1,0 +1,812 @@
+'use client';
+
+import Link from 'next/link';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import {
+  ArrowLeft,
+  Bell,
+  Copy,
+  FileText,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wallet,
+} from 'lucide-react';
+import {
+  FAMILY_CATEGORY_LABELS,
+  type ExtractedBondDraft,
+  type FamilyHolder,
+  type FamilyInstrumentCategory,
+  type FamilyPolicy,
+  type FamilyVaultSnapshot,
+  type MonthlyEntryType,
+} from '@/lib/family/types';
+import PolicyEditorModal from './PolicyEditorModal';
+import styles from './family.module.css';
+
+const INR = new Intl.NumberFormat('en-IN', {
+  style: 'currency',
+  currency: 'INR',
+  maximumFractionDigits: 0,
+});
+
+function fmtInr(value: number): string {
+  return INR.format(Math.round(value || 0));
+}
+
+const HOLDER_FILTERS: Array<'All' | FamilyHolder> = ['All', 'Mom', 'Dad', 'Joint'];
+
+const QUICK_AI_PROMPTS = [
+  "Explain all of Mom's bonds and policies in simple words",
+  'Are both Mom and Dad covered for health insurance?',
+  'Which bonds or policies mature next, and for how much?',
+  'Check if any policy is missing a nominee or due date',
+];
+
+export default function FamilyVaultPage() {
+  const [snapshot, setSnapshot] = useState<FamilyVaultSnapshot | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [month, setMonth] = useState('');
+  const [holderFilter, setHolderFilter] = useState<'All' | FamilyHolder>('All');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | FamilyInstrumentCategory>('all');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+
+  // Upload & AI Extraction state
+  const [uploadHolderHint, setUploadHolderHint] = useState<FamilyHolder>('Mom');
+  const [uploadNote, setUploadNote] = useState('');
+  const [uploading, setUploading] = useState(false);
+
+  // Modal state
+  const [modalMode, setModalMode] = useState<'draft' | 'manual' | 'inspect' | null>(null);
+  const [draft, setDraft] = useState<ExtractedBondDraft | null>(null);
+  const [selectedPolicy, setSelectedPolicy] = useState<FamilyPolicy | null>(null);
+
+  // Monthly Ledger Quick Add
+  const [entryHolder, setEntryHolder] = useState<FamilyHolder>('Mom');
+  const [entryType, setEntryType] = useState<MonthlyEntryType>('pension');
+  const [entryTitle, setEntryTitle] = useState('');
+  const [entryCategory, setEntryCategory] = useState('Pension');
+  const [entryAmount, setEntryAmount] = useState('');
+  const [entryBusy, setEntryBusy] = useState(false);
+
+  // Ask Family AI state
+  const [question, setQuestion] = useState('');
+  const [asking, setAsking] = useState(false);
+  const [aiAnswer, setAiAnswer] = useState('');
+
+  const loadSnapshot = useCallback(async (targetMonth?: string) => {
+    try {
+      const qs = targetMonth ? `?month=${encodeURIComponent(targetMonth)}` : '';
+      const res = await fetch(`/api/family${qs}`, { cache: 'no-store' });
+      const json = (await res.json()) as FamilyVaultSnapshot & { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Failed to load Family Vault.');
+      setSnapshot(json);
+      if (!targetMonth) setMonth(json.month);
+      setErrorMsg('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load Family Vault.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSnapshot();
+  }, [loadSnapshot]);
+
+  const handleMonthChange = (nextMonth: string) => {
+    setMonth(nextMonth);
+    void loadSnapshot(nextMonth);
+  };
+
+  const handleUploadFiles = async (e: ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files;
+    if (!selected || selected.length === 0) return;
+    setUploading(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const form = new FormData();
+      for (const file of Array.from(selected)) {
+        form.append('files', file);
+      }
+      form.append('hintHolder', uploadHolderHint);
+      if (uploadNote.trim()) form.append('userNote', uploadNote.trim());
+
+      const res = await fetch('/api/family/ingest', { method: 'POST', body: form });
+      const json = (await res.json()) as { ok?: boolean; draft?: ExtractedBondDraft; error?: string };
+      if (!res.ok || !json.ok || !json.draft) {
+        throw new Error(json.error || 'Could not extract document.');
+      }
+      setDraft(json.draft);
+      setSelectedPolicy(null);
+      setModalMode('draft');
+      setUploadNote('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleAddMonthlyEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!entryTitle.trim() || !entryAmount.trim() || entryBusy) return;
+    setEntryBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/family', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create_monthly',
+          month: month || snapshot?.month,
+          holder: entryHolder,
+          entryType,
+          title: entryTitle.trim(),
+          category: entryCategory.trim() || 'General',
+          amount: Number(entryAmount),
+          status: entryType === 'expense' ? 'paid' : 'paid',
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || 'Could not add entry.');
+      setEntryTitle('');
+      setEntryAmount('');
+      await loadSnapshot(month || snapshot?.month);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save entry.');
+    } finally {
+      setEntryBusy(false);
+    }
+  };
+
+  const handleCopyPrevMonth = async () => {
+    if (!snapshot) return;
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await fetch('/api/family', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'copy_previous_month', month: snapshot.month }),
+      });
+      const json = (await res.json()) as { ok?: boolean; copied?: number; error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || 'Copy failed.');
+      setNoticeMsg(
+        json.copied && json.copied > 0
+          ? `Copied ${json.copied} recurring pension & expense items from previous month.`
+          : 'This month already has entries or previous month was empty.',
+      );
+      await loadSnapshot(snapshot.month);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Copy failed.');
+    }
+  };
+
+  const handleToggleEntry = async (id: string) => {
+    await fetch('/api/family', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'toggle_monthly', id }),
+    });
+    await loadSnapshot(month || snapshot?.month);
+  };
+
+  const handleDeleteEntry = async (id: string) => {
+    await fetch('/api/family', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete_monthly', id }),
+    });
+    await loadSnapshot(month || snapshot?.month);
+  };
+
+  const handleMarkEventPaid = async (policyId: string) => {
+    await fetch('/api/family', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'mark_paid', id: policyId, month: month || snapshot?.month }),
+    });
+    await loadSnapshot(month || snapshot?.month);
+  };
+
+  const handleAskAi = async (customPrompt?: string) => {
+    const q = (customPrompt ?? question).trim();
+    if (!q || asking) return;
+    if (customPrompt) setQuestion(customPrompt);
+    setAsking(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/family', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ask', question: q }),
+      });
+      const json = (await res.json()) as { ok?: boolean; answer?: string; error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || 'AI query failed.');
+      setAiAnswer(json.answer ?? '');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'AI request failed.');
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  const filteredPolicies = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.policies.filter((p) => {
+      if (holderFilter !== 'All' && p.holder !== holderFilter) return false;
+      if (categoryFilter !== 'all' && p.category !== categoryFilter) return false;
+      return true;
+    });
+  }, [snapshot, holderFilter, categoryFilter]);
+
+  const filteredMonthlyEntries = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.monthlyEntries.filter((e) => holderFilter === 'All' || e.holder === holderFilter);
+  }, [snapshot, holderFilter]);
+
+  const filteredEvents = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.upcomingEvents.filter((ev) => holderFilter === 'All' || ev.holder === holderFilter);
+  }, [snapshot, holderFilter]);
+
+  return (
+    <div className={styles.page}>
+      {/* Top Bar */}
+      <header className={styles.topbar}>
+        <div className={styles.topbarInner}>
+          <div className={styles.brandGroup}>
+            <Link href="/" className={styles.backLink}>
+              <ArrowLeft size={14} />
+              <span>Operator</span>
+            </Link>
+            <div className={styles.titleWrap}>
+              <span>Mom &amp; Dad · Govt Pension &amp; Bonds</span>
+              <h1>Family Wealth Vault</h1>
+            </div>
+          </div>
+
+          <div className={styles.controls}>
+            <div className={styles.pillGroup} role="tablist" aria-label="Filter by Family Member">
+              {HOLDER_FILTERS.map((h) => (
+                <button
+                  key={h}
+                  type="button"
+                  onClick={() => setHolderFilter(h)}
+                  className={`${styles.pillBtn} ${holderFilter === h ? styles.pillBtnActive : ''}`}
+                >
+                  {h}
+                </button>
+              ))}
+            </div>
+
+            <select
+              aria-label="Select Month"
+              className={styles.monthSelect}
+              value={month || snapshot?.month || ''}
+              onChange={(e) => handleMonthChange(e.target.value)}
+            >
+              {(snapshot?.availableMonths ?? []).map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              className="btn active"
+              onClick={() => {
+                setDraft(null);
+                setSelectedPolicy(null);
+                setModalMode('manual');
+              }}
+            >
+              <Plus size={14} />
+              <span>Add Bond / Policy</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className={styles.content}>
+        {errorMsg && (
+          <div
+            className={styles.glassCard}
+            style={{ padding: '0.85rem 1rem', borderColor: 'var(--danger)', color: 'var(--danger)', fontSize: '13px' }}
+          >
+            {errorMsg}
+          </div>
+        )}
+        {noticeMsg && (
+          <div
+            className={styles.glassCard}
+            style={{ padding: '0.85rem 1rem', borderColor: 'var(--lime)', color: 'var(--lime)', fontSize: '13px' }}
+          >
+            {noticeMsg}
+          </div>
+        )}
+
+        {/* Hero Summary Cards */}
+        <section className={styles.statsGrid}>
+          <article className={styles.glassCard}>
+            <div className={styles.statLabel}>Total Tracked Wealth</div>
+            <div className={styles.statValue}>{fmtInr(snapshot?.summary.totalInvestedOrCurrent ?? 0)}</div>
+            <div className={styles.statMeta}>
+              Projected maturity: <strong>{fmtInr(snapshot?.summary.totalProjectedMaturity ?? 0)}</strong>
+              {' · '}Mom {fmtInr(snapshot?.summary.momWealth ?? 0)} / Dad {fmtInr(snapshot?.summary.dadWealth ?? 0)}
+            </div>
+          </article>
+
+          <article className={styles.glassCard}>
+            <div className={styles.statLabel}>Health &amp; Life Shield</div>
+            <div className={styles.statValue}>{fmtInr(snapshot?.summary.healthCoverTotal ?? 0)}</div>
+            <div className={styles.statMeta}>
+              Health Cover · Life / LIC Cover: <strong>{fmtInr(snapshot?.summary.lifeCoverTotal ?? 0)}</strong>
+            </div>
+          </article>
+
+          <article className={styles.glassCard}>
+            <div className={styles.statLabel}>Monthly Pension &amp; Surplus ({snapshot?.month ?? '...'})</div>
+            <div
+              className={styles.statValue}
+              style={{
+                color:
+                  (snapshot?.summary.monthNetSurplus ?? 0) >= 0 ? 'var(--lime)' : 'var(--danger)',
+              }}
+            >
+              {fmtInr(snapshot?.summary.monthNetSurplus ?? 0)}
+            </div>
+            <div className={styles.statMeta}>
+              In: {fmtInr(snapshot?.summary.monthIncomeTotal ?? 0)} · Out:{' '}
+              {fmtInr((snapshot?.summary.monthExpenseTotal ?? 0) + (snapshot?.summary.monthPremiumTotal ?? 0))}
+            </div>
+          </article>
+
+          <article className={styles.glassCard}>
+            <div className={styles.statLabel}>Next Due / Maturity Alert</div>
+            {snapshot?.summary.nextUpcomingEvent ? (
+              <>
+                <div className={styles.statValue} style={{ fontSize: '1.25rem', color: 'var(--amber)' }}>
+                  {snapshot.summary.nextUpcomingEvent.daysUntil === 0
+                    ? 'Today'
+                    : snapshot.summary.nextUpcomingEvent.daysUntil < 0
+                      ? `${Math.abs(snapshot.summary.nextUpcomingEvent.daysUntil)}d overdue`
+                      : `In ${snapshot.summary.nextUpcomingEvent.daysUntil} days`}
+                </div>
+                <div className={styles.statMeta}>
+                  {snapshot.summary.nextUpcomingEvent.holder}: {snapshot.summary.nextUpcomingEvent.title} (
+                  {snapshot.summary.nextUpcomingEvent.dueDate})
+                </div>
+              </>
+            ) : (
+              <>
+                <div className={styles.statValue} style={{ fontSize: '1.25rem' }}>All Clear</div>
+                <div className={styles.statMeta}>
+                  {snapshot?.summary.activePoliciesCount ?? 0} active bonds/policies tracked
+                </div>
+              </>
+            )}
+          </article>
+        </section>
+
+        {/* Smart AI Bond / PDF / Photo Dropzone */}
+        <section className={`${styles.glassCard} ${styles.uploadBanner}`}>
+          <div style={{ maxWidth: '540px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+              <Sparkles size={15} style={{ color: 'var(--lime)' }} />
+              <strong style={{ fontFamily: 'var(--font-display)', fontSize: '14px' }}>
+                Smart Bond &amp; Policy Reader (Photo + PDF)
+              </strong>
+            </div>
+            <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+              Upload photos of old paper bonds (front &amp; back) or policy PDFs. VIRA extracts all numbers, maturity dates,
+              nominee info, and writes a plain-English explanation so you understand every scheme.
+            </p>
+          </div>
+
+          <div className={styles.uploadControls}>
+            <select
+              aria-label="Document Owner Hint"
+              className={styles.select}
+              value={uploadHolderHint}
+              onChange={(e) => setUploadHolderHint(e.target.value as FamilyHolder)}
+            >
+              <option value="Mom">Owner: Mom</option>
+              <option value="Dad">Owner: Dad</option>
+              <option value="Joint">Owner: Joint</option>
+            </select>
+
+            <input
+              className={styles.input}
+              style={{ minWidth: '210px' }}
+              placeholder="Optional note (e.g. Mom's old LIC)"
+              value={uploadNote}
+              onChange={(e) => setUploadNote(e.target.value)}
+            />
+
+            <label className="btn active" style={{ cursor: uploading ? 'wait' : 'pointer' }}>
+              <Upload size={14} />
+              <span>{uploading ? 'Reading Document...' : 'Upload Photo / PDF'}</span>
+              <input
+                type="file"
+                multiple
+                accept=".pdf,image/jpeg,image/png,image/webp"
+                onChange={handleUploadFiles}
+                disabled={uploading}
+                style={{ display: 'none' }}
+              />
+            </label>
+          </div>
+        </section>
+
+        {/* Main 2-Column Workspace */}
+        <div className={styles.workspace}>
+          {/* Left Column: Bonds & Policies Vault */}
+          <div className={styles.columnStack}>
+            <section className={styles.glassCard}>
+              <div className={styles.sectionHeader}>
+                <div>
+                  <h2 className={styles.sectionTitle}>Bonds, Insurance &amp; Govt Schemes ({filteredPolicies.length})</h2>
+                  <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                    Click any card to read the plain-English guide, view uploaded papers, or log a premium payment.
+                  </p>
+                </div>
+              </div>
+
+              <div className={styles.chipRow}>
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('all')}
+                  className={`${styles.chip} ${categoryFilter === 'all' ? styles.chipActive : ''}`}
+                >
+                  All
+                </button>
+                {(Object.entries(FAMILY_CATEGORY_LABELS) as Array<[FamilyInstrumentCategory, string]>).map(
+                  ([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setCategoryFilter(key)}
+                      className={`${styles.chip} ${categoryFilter === key ? styles.chipActive : ''}`}
+                    >
+                      {label}
+                    </button>
+                  ),
+                )}
+              </div>
+
+              {loading ? (
+                <p style={{ fontSize: '13px', color: 'var(--text-muted)' }}>Loading Family Vault...</p>
+              ) : filteredPolicies.length === 0 ? (
+                <div className={styles.plainBox}>
+                  No bonds or policies saved in this view yet. Click <strong>Upload Photo / PDF</strong> above to scan your
+                  first paper bond, LIC policy, health insurance, or pension PPO—or click <strong>Add Bond / Policy</strong>.
+                </div>
+              ) : (
+                <div className={styles.policyList}>
+                  {filteredPolicies.map((p) => (
+                    <div
+                      key={p.id}
+                      className={styles.policyCard}
+                      onClick={() => {
+                        setSelectedPolicy(p);
+                        setDraft(null);
+                        setModalMode('inspect');
+                      }}
+                    >
+                      <div className={styles.policyTop}>
+                        <div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
+                            <span
+                              className={`${styles.badge} ${
+                                p.holder === 'Mom' ? styles.badgeMom : p.holder === 'Dad' ? styles.badgeDad : ''
+                              }`}
+                            >
+                              {p.holder}
+                            </span>
+                            <span className={styles.badge}>{FAMILY_CATEGORY_LABELS[p.category]}</span>
+                            {p.documents.length > 0 && (
+                              <span className={styles.badge}>
+                                <FileText size={10} /> {p.documents.length} file{p.documents.length > 1 ? 's' : ''}
+                              </span>
+                            )}
+                            {!p.nominee && (
+                              <span className={`${styles.badge} ${styles.badgeWarn}`}>Nominee Missing</span>
+                            )}
+                          </div>
+                          <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '15px', fontWeight: 700 }}>
+                            {p.title}
+                          </h3>
+                          <p style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                            {p.issuer || 'Issuer not set'}
+                            {p.policyNumber ? ` · #${p.policyNumber}` : ''}
+                            {p.nominee ? ` · Nominee: ${p.nominee}` : ''}
+                          </p>
+                        </div>
+
+                        <span className={styles.badge}>{p.status}</span>
+                      </div>
+
+                      {p.plainSummary && (
+                        <p style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                          {p.plainSummary.length > 180 ? `${p.plainSummary.slice(0, 180)}...` : p.plainSummary}
+                        </p>
+                      )}
+
+                      <div className={styles.policyMetrics}>
+                        <div>
+                          <span>{p.category === 'health_insurance' ? 'Health Cover' : 'Value / Principal'}</span>
+                          <strong>
+                            {p.category === 'health_insurance'
+                              ? fmtInr(p.sumAssured)
+                              : fmtInr(p.currentValue || p.principalAmount)}
+                          </strong>
+                        </div>
+                        <div>
+                          <span>Premium ({p.premiumFrequency.replace('_', '-')})</span>
+                          <strong>{p.premiumAmount > 0 ? fmtInr(p.premiumAmount) : '—'}</strong>
+                        </div>
+                        <div>
+                          <span>{p.maturityDate ? 'Maturity' : 'Next Due'}</span>
+                          <strong>{p.maturityDate || p.nextDueDate || 'Not set'}</strong>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Right Column: AI Advisor + Reminders + Monthly Finance */}
+          <div className={styles.columnStack}>
+            {/* Smart ChatGPT Family Advisor */}
+            <section className={styles.glassCard}>
+              <div className={styles.sectionHeader} style={{ marginBottom: '0.65rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <ShieldCheck size={16} style={{ color: 'var(--lime)' }} />
+                  <h2 className={styles.sectionTitle}>Ask ChatGPT About Family Bonds</h2>
+                </div>
+              </div>
+
+              <div className={styles.chipRow} style={{ marginBottom: '0.75rem' }}>
+                {QUICK_AI_PROMPTS.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className={styles.chip}
+                    onClick={() => void handleAskAi(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAskAi();
+                }}
+                style={{ display: 'flex', gap: '8px' }}
+              >
+                <input
+                  className={styles.input}
+                  style={{ flex: 1 }}
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  placeholder="Ask anything about Mom/Dad's policies, maturity, pension..."
+                />
+                <button type="submit" className="btn active" disabled={asking || !question.trim()}>
+                  {asking ? 'Thinking...' : 'Ask'}
+                </button>
+              </form>
+
+              {aiAnswer && (
+                <div className={styles.plainBox} style={{ marginTop: '0.85rem', whiteSpace: 'pre-wrap' }}>
+                  {aiAnswer}
+                </div>
+              )}
+            </section>
+
+            {/* Upcoming Renewals & Maturities */}
+            <section className={styles.glassCard}>
+              <div className={styles.sectionHeader} style={{ marginBottom: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Bell size={15} style={{ color: 'var(--amber)' }} />
+                  <h2 className={styles.sectionTitle}>Upcoming Dues &amp; Maturities</h2>
+                </div>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                  Auto-reminds at 30d, 7d &amp; 1d
+                </span>
+              </div>
+
+              {filteredEvents.length === 0 ? (
+                <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                  No dues or maturities scheduled in the next 12–24 months.
+                </p>
+              ) : (
+                <div className={styles.ledgerList}>
+                  {filteredEvents.slice(0, 8).map((ev) => (
+                    <div key={`${ev.policyId}-${ev.kind}-${ev.dueDate}`} className={styles.ledgerRow}>
+                      <div>
+                        <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
+                          {ev.holder} · {ev.title}
+                        </div>
+                        <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                          {ev.kind === 'maturity' ? 'Matures' : 'Due'} {ev.dueDate} (
+                          {ev.daysUntil === 0
+                            ? 'Today'
+                            : ev.daysUntil < 0
+                              ? `${Math.abs(ev.daysUntil)}d overdue`
+                              : `in ${ev.daysUntil}d`}
+                          )
+                          {ev.amount > 0 ? ` · ${fmtInr(ev.amount)}` : ''}
+                        </div>
+                      </div>
+                      {ev.kind === 'premium_due' && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: '4px 9px', fontSize: '10px' }}
+                          onClick={() => void handleMarkEventPaid(ev.policyId)}
+                        >
+                          Paid
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Parents' Monthly Pension & Finance Ledger (No Fold!) */}
+            <section className={styles.glassCard}>
+              <div className={styles.sectionHeader} style={{ marginBottom: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Wallet size={15} style={{ color: 'var(--lime)' }} />
+                  <h2 className={styles.sectionTitle}>Monthly Pension &amp; Expenses ({snapshot?.month ?? ''})</h2>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '4px 10px', fontSize: '10px' }}
+                  onClick={handleCopyPrevMonth}
+                >
+                  <Copy size={12} />
+                  <span>Copy Prev Month</span>
+                </button>
+              </div>
+
+              <form
+                onSubmit={handleAddMonthlyEntry}
+                style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px', marginBottom: '0.85rem' }}
+              >
+                <select
+                  className={styles.select}
+                  value={entryHolder}
+                  onChange={(e) => setEntryHolder(e.target.value as FamilyHolder)}
+                >
+                  <option value="Mom">Mom</option>
+                  <option value="Dad">Dad</option>
+                  <option value="Joint">Joint</option>
+                </select>
+
+                <select
+                  className={styles.select}
+                  value={entryType}
+                  onChange={(e) => {
+                    const next = e.target.value as MonthlyEntryType;
+                    setEntryType(next);
+                    if (next === 'pension') setEntryCategory('Pension');
+                    else if (next === 'expense') setEntryCategory('Household');
+                    else if (next === 'premium') setEntryCategory('Premium');
+                    else if (next === 'investment') setEntryCategory('Savings');
+                    else setEntryCategory('Income');
+                  }}
+                >
+                  <option value="pension">Govt Pension (+)</option>
+                  <option value="income">Other Income (+)</option>
+                  <option value="expense">Monthly Expense (-)</option>
+                  <option value="premium">Bond/Policy Premium (-)</option>
+                  <option value="investment">New Bond / FD (-)</option>
+                </select>
+
+                <input
+                  className={styles.input}
+                  placeholder="Title (e.g. Mom Monthly Pension)"
+                  value={entryTitle}
+                  onChange={(e) => setEntryTitle(e.target.value)}
+                  required
+                />
+
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <input
+                    type="number"
+                    className={styles.input}
+                    style={{ flex: 1 }}
+                    placeholder="Amount ₹"
+                    value={entryAmount}
+                    onChange={(e) => setEntryAmount(e.target.value)}
+                    required
+                  />
+                  <button type="submit" className="btn active" disabled={entryBusy}>
+                    Add
+                  </button>
+                </div>
+              </form>
+
+              {filteredMonthlyEntries.length === 0 ? (
+                <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                  No monthly entries logged for {snapshot?.month} yet. Log Mom&apos;s pension, Dad&apos;s income, and monthly bills
+                  safely without linking bank accounts.
+                </p>
+              ) : (
+                <div className={styles.ledgerList}>
+                  {filteredMonthlyEntries.map((entry) => {
+                    const isInflow = entry.entryType === 'pension' || entry.entryType === 'income';
+                    return (
+                      <div key={entry.id} className={styles.ledgerRow}>
+                        <div>
+                          <div style={{ fontWeight: 600 }}>
+                            <span style={{ color: 'var(--text-muted)', marginRight: '6px' }}>[{entry.holder}]</span>
+                            {entry.title}
+                          </div>
+                          <div style={{ fontSize: '10px', color: 'var(--text-dim)' }}>
+                            {entry.entryType.toUpperCase()} · {entry.category}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <strong
+                            style={{
+                              fontFamily: 'var(--font-mono)',
+                              color: isInflow ? 'var(--lime)' : 'var(--amber)',
+                            }}
+                          >
+                            {isInflow ? '+' : '-'}
+                            {fmtInr(entry.amount)}
+                          </strong>
+                          <button
+                            type="button"
+                            className={styles.chip}
+                            onClick={() => void handleToggleEntry(entry.id)}
+                          >
+                            {entry.status}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteEntry(entry.id)}
+                            aria-label="Delete entry"
+                            style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer' }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      </main>
+
+      {modalMode && (
+        <PolicyEditorModal
+          mode={modalMode}
+          draft={draft}
+          policy={selectedPolicy}
+          month={month || snapshot?.month || ''}
+          onClose={() => setModalMode(null)}
+          onSaved={() => loadSnapshot(month || snapshot?.month)}
+        />
+      )}
+    </div>
+  );
+}

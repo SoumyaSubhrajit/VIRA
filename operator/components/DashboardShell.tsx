@@ -2,12 +2,17 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import type { GymData, FinanceData, CareerData, MemoryEntry } from '@/lib/types';
+import type { FamilyVaultSnapshot } from '@/lib/family/types';
+import type { WarRoomSnapshot } from '@/lib/planner/types';
 import type { MonitoringAlert, MonitoringSnapshot } from '@/lib/monitoring/monitor';
 import GymPanel from './GymPanel';
 import FinancePanel from './FinancePanel';
 import CareerPanel from './CareerPanel';
 import GuidePanel from './GuidePanel';
+import FamilyPanel from './FamilyPanel';
+import PlannerPanel from './PlannerPanel';
 import GlassCustomizer from './GlassCustomizer';
+import ViraMoodBar from './ViraMoodBar';
 import {
   applyGlassConfig,
   DEFAULT_GLASS_CONFIG,
@@ -23,6 +28,8 @@ export default function DashboardShell() {
   const [finance, setFinance] = useState<FinanceData | null>(null);
   const [career, setCareer] = useState<CareerData | null>(null);
   const [memory, setMemory] = useState<MemoryEntry[]>([]);
+  const [family, setFamily] = useState<FamilyVaultSnapshot | null>(null);
+  const [planner, setPlanner] = useState<WarRoomSnapshot | null>(null);
 
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -49,11 +56,13 @@ export default function DashboardShell() {
   };
 
   const fetchData = async () => {
-    const [gRes, fRes, cRes, mRes] = await Promise.all([
+    const [gRes, fRes, cRes, mRes, famRes, planRes] = await Promise.all([
       fetch('/api/gym').catch(() => null),
       fetch('/api/finance').catch(() => null),
       fetch('/api/career').catch(() => null),
       fetch('/api/guide').catch(() => null),
+      fetch('/api/family').catch(() => null),
+      fetch('/api/planner').catch(() => null),
     ]);
 
     if (gRes?.ok) {
@@ -67,6 +76,8 @@ export default function DashboardShell() {
     if (fRes?.ok) setFinance(await fRes.json());
     if (cRes?.ok) setCareer(await cRes.json());
     if (mRes?.ok) setMemory(await mRes.json());
+    if (famRes?.ok) setFamily(await famRes.json());
+    if (planRes?.ok) setPlanner(await planRes.json());
 
     setLastSynced(new Date());
   };
@@ -112,6 +123,9 @@ export default function DashboardShell() {
     }) => {
       if (json.monitoring) {
         setMonitoring(json.monitoring);
+        if (json.monitoring.mood?.state) {
+          document.documentElement.dataset.viraMood = json.monitoring.mood.state;
+        }
       }
       const now = Date.now();
       const dismissed = getDismissed();
@@ -356,6 +370,34 @@ export default function DashboardShell() {
                 Dashboard
               </Link>
               <Link
+                href="/vira"
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  color: 'var(--lime)',
+                  textDecoration: 'none',
+                  transition: 'color 0.15s ease',
+                }}
+              >
+                VIRA
+              </Link>
+              <Link
+                href="/planner"
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: 'var(--text-muted)',
+                  textDecoration: 'none',
+                  transition: 'color 0.15s ease',
+                }}
+              >
+                War Room
+              </Link>
+              <Link
                 href="/gym"
                 style={{
                   padding: '6px 12px',
@@ -382,6 +424,20 @@ export default function DashboardShell() {
                 }}
               >
                 Finance
+              </Link>
+              <Link
+                href="/family"
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  color: 'var(--text-muted)',
+                  textDecoration: 'none',
+                  transition: 'color 0.15s ease',
+                }}
+              >
+                Family Vault
               </Link>
               <Link
                 href="/career"
@@ -532,12 +588,25 @@ export default function DashboardShell() {
             >
               {cmdBusy ? 'Running...' : 'Run'}
             </button>
+            <Link
+              href="/vira"
+              className="btn active"
+              style={{ height: '30px', padding: '0 12px', fontSize: '11px', textDecoration: 'none' }}
+            >
+              VIRA Brain →
+            </Link>
           </form>
           {cmdResult && (
             <div style={{ fontSize: '12px', color: 'var(--lime)', fontWeight: 500, paddingLeft: '6px' }}>
               {cmdResult}
             </div>
           )}
+          <ViraMoodBar
+            externalMood={monitoring?.mood}
+            onMoodUpdated={(nextMood) =>
+              setMonitoring((prev) => (prev ? { ...prev, mood: nextMood } : prev))
+            }
+          />
           {notifPermission === 'default' && (
             <div style={{ fontSize: '11px', color: 'var(--text-muted)', paddingLeft: '6px' }}>
               Want popup desktop notifications for reminders?{' '}
@@ -638,12 +707,14 @@ export default function DashboardShell() {
           }}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+            <PlannerPanel data={planner} loading={loadingInitial} />
             <GymPanel data={gym} loading={loadingInitial} error={gymError} />
             <CareerPanel data={career} loading={loadingInitial} onUpdate={setCareer} />
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
             <FinancePanel data={finance} loading={loadingInitial} onRefresh={fetchData} />
+            <FamilyPanel data={family} loading={loadingInitial} />
             <GuidePanel entries={memory} loading={refreshing} />
           </div>
         </div>

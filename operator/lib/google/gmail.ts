@@ -34,7 +34,7 @@ export async function sendWithConnectedGmail(input: {
 
     const boundary = `vira_${crypto.randomBytes(12).toString('hex')}`;
     const message = [
-      `From: VIRA Mission Control <${authorized.connection.email}>`,
+      `From: VIRA <${authorized.connection.email}>`,
       `To: ${input.to}`,
       `Subject: ${encodeSubject(input.subject)}`,
       'MIME-Version: 1.0',

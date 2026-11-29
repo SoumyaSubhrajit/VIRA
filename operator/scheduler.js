@@ -49,6 +49,25 @@ cron.schedule('* * * * *', async () => {
   }
 }, { timezone: 'Asia/Kolkata' });
 
+// Check scheduled WhatsApp briefings (07:15 AM Morning, 21:40 Sprint, 23:55 Closeout) every minute.
+cron.schedule('* * * * *', async () => {
+  try {
+    const headers = process.env.SCHEDULER_SECRET
+      ? { Authorization: `Bearer ${process.env.SCHEDULER_SECRET}`, 'Content-Type': 'application/json' }
+      : { 'Content-Type': 'application/json' };
+    const result = await callEndpoint('/api/whatsapp/dispatch', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ mode: 'scheduled' }),
+    });
+    if (result.status === 'sent' || result.status === 'failed') {
+      console.log('[WhatsApp briefing]', result);
+    }
+  } catch (error) {
+    console.error('[WhatsApp briefing] Dispatch failed:', error.message);
+  }
+}, { timezone: 'Asia/Kolkata' });
+
 // Import bank/UPI transaction alert emails once daily. Override this cron
 // expression with FINANCE_IMPORT_CRON in .env.local.
 cron.schedule(process.env.FINANCE_IMPORT_CRON || '15 2 * * *', async () => {

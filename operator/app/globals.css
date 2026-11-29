@@ -257,3 +257,59 @@ html[data-ui-theme="apple-glass-dark"][data-glass-wallpaper="minimal"] body {
   border-radius: 4px;
   padding: 2px 6px;
 }
+
+/* ── VIRA Adaptive Mood Stage Aura (Light & Dark Apple Glass) ─────────────── */
+[data-ui-theme="apple-glass"][data-vira-mood="worried_care"] .glass-stage,
+html[data-ui-theme="apple-glass"][data-vira-mood="worried_care"] body {
+  background:
+    radial-gradient(60% 50% at 15% 10%, rgba(251, 191, 36, 0.30) 0%, transparent 65%),
+    radial-gradient(50% 45% at 85% 16%, rgba(253, 230, 138, 0.34) 0%, transparent 62%),
+    linear-gradient(150deg, #FBF8F1 0%, #F5EFE4 52%, #F3F0EA 100%);
+  background-attachment: fixed;
+}
+
+[data-ui-theme="apple-glass"][data-vira-mood="pleading_comeback"] .glass-stage,
+html[data-ui-theme="apple-glass"][data-vira-mood="pleading_comeback"] body {
+  background:
+    radial-gradient(60% 50% at 16% 12%, rgba(251, 146, 60, 0.34) 0%, transparent 65%),
+    radial-gradient(50% 45% at 84% 18%, rgba(253, 186, 116, 0.30) 0%, transparent 62%),
+    linear-gradient(150deg, #FDF6F0 0%, #F9EAE0 52%, #F5ECE9 100%);
+  background-attachment: fixed;
+}
+
+[data-ui-theme="apple-glass"][data-vira-mood="fierce_push"] .glass-stage,
+html[data-ui-theme="apple-glass"][data-vira-mood="fierce_push"] body {
+  background:
+    radial-gradient(62% 52% at 14% 8%, rgba(244, 63, 94, 0.30) 0%, transparent 65%),
+    radial-gradient(50% 45% at 88% 14%, rgba(251, 113, 133, 0.24) 0%, transparent 62%),
+    linear-gradient(150deg, #FAF1F3 0%, #F4E6EA 52%, #EFE8EC 100%);
+  background-attachment: fixed;
+}
+
+[data-ui-theme="apple-glass"][data-vira-mood="thriving_reward"] .glass-stage,
+html[data-ui-theme="apple-glass"][data-vira-mood="thriving_reward"] body {
+  background:
+    radial-gradient(58% 48% at 14% 10%, rgba(52, 211, 153, 0.34) 0%, transparent 65%),
+    radial-gradient(50% 45% at 88% 14%, rgba(250, 204, 21, 0.26) 0%, transparent 62%),
+    radial-gradient(50% 48% at 52% 88%, rgba(56, 189, 248, 0.24) 0%, transparent 65%),
+    linear-gradient(150deg, #EEF9F4 0%, #E8F5EF 52%, #EFF5F9 100%);
+  background-attachment: fixed;
+}
+
+[data-ui-theme="apple-glass-dark"][data-vira-mood="fierce_push"] .glass-stage,
+html[data-ui-theme="apple-glass-dark"][data-vira-mood="fierce_push"] body {
+  background:
+    radial-gradient(55% 48% at 15% 12%, rgba(225, 29, 72, 0.28) 0%, transparent 64%),
+    radial-gradient(46% 44% at 86% 18%, rgba(244, 63, 94, 0.18) 0%, transparent 62%),
+    linear-gradient(145deg, #12080C 0%, #160B11 55%, #0D090D 100%);
+  background-attachment: fixed;
+}
+
+[data-ui-theme="apple-glass-dark"][data-vira-mood="thriving_reward"] .glass-stage,
+html[data-ui-theme="apple-glass-dark"][data-vira-mood="thriving_reward"] body {
+  background:
+    radial-gradient(55% 48% at 14% 10%, rgba(16, 185, 129, 0.28) 0%, transparent 65%),
+    radial-gradient(48% 44% at 86% 16%, rgba(245, 158, 11, 0.20) 0%, transparent 62%),
+    linear-gradient(145deg, #07120E 0%, #0A1713 55%, #090E14 100%);
+  background-attachment: fixed;
+}

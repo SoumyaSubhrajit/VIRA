@@ -3,6 +3,8 @@ import { createTask } from '@/lib/scheduler/db';
 import { applyGymAction, getGymOsSnapshot } from '@/lib/gym/db';
 import { getFinanceData } from '@/lib/financeData';
 import { getCareerData, saveCareerData } from '@/lib/careerData';
+import { buildFamilyAiContext } from '@/lib/family/db';
+import { buildWarRoomAiContext } from '@/lib/planner/db';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -30,11 +32,25 @@ export async function POST(request: NextRequest) {
     }
 
     const today = istToday();
-    const [gym, finance, career] = await Promise.all([
+    const [gym, finance, career, familyContextRaw, warRoomRaw] = await Promise.all([
       getGymOsSnapshot(today),
       getFinanceData('default-user'),
       getCareerData('default-user'),
+      buildFamilyAiContext().catch(() => '{}'),
+      buildWarRoomAiContext().catch(() => '{}'),
     ]);
+    let familyVault: unknown = {};
+    let warRoom: unknown = {};
+    try {
+      familyVault = JSON.parse(familyContextRaw);
+    } catch {
+      familyVault = {};
+    }
+    try {
+      warRoom = JSON.parse(warRoomRaw);
+    } catch {
+      warRoom = {};
+    }
 
     const context = {
       today,
@@ -57,6 +73,8 @@ export async function POST(request: NextRequest) {
         milestone: career.currentMilestone,
         monthlyIncome: career.currentIncome,
       },
+      familyVault,
+      warRoom,
     };
 
     const model = process.env.OPENAI_FINANCE_MODEL || 'gpt-4o-mini';
@@ -80,7 +98,7 @@ Valid actions:
 2) {"action":"log_weight","weightKg":number,"date":"YYYY-MM-DD"}
 3) {"action":"swap_gym","firstDate":"YYYY-MM-DD","secondDate":"YYYY-MM-DD"}
 4) {"action":"update_career","currentMilestone":"...","currentIncome":number|null}
-5) {"action":"answer","message":"concise 1-2 sentence answer using live data"}
+5) {"action":"answer","message":"concise 1-3 sentence answer using live data (including context.familyVault for Mom & Dad bonds/pension and context.warRoom for today's 2.5h sprint, System Design progress, and job-switch applications)"}
 
 Always return valid JSON only.`,
           },

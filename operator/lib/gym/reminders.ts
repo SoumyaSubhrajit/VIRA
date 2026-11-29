@@ -1,9 +1,18 @@
-import { Resend } from 'resend';
 import { getGoogleTaskLink } from '@/lib/google/db';
-import { sendWithConnectedGmail } from '@/lib/google/gmail';
 import { syncTaskToGoogle } from '@/lib/google/sync';
 import { getSchedulerDb, getTasksForDate } from '@/lib/scheduler/db';
 import { getFinanceData } from '@/lib/financeData';
+import { sendViraMail, viraAppUrl } from '@/lib/mail/deliver';
+import {
+  adaptSubjectToMood,
+  renderViraEmail,
+  type ViraEmailInput,
+  type ViraMailRowItem,
+  type ViraMailSection,
+} from '@/lib/mail/template';
+import { butlerGreeting, formatInrWhole, getIstCalendarContext } from '@/lib/mail/voice';
+import { getViraMoodReport } from '@/lib/vira/mood';
+import type { ViraMoodReport } from '@/lib/vira/types';
 import { getGymOsSnapshot } from './db';
 import {
   claimGymReminder,
@@ -72,36 +81,56 @@ function time12(time: string): string {
 
 function phaseCopy(slot: GymReminderSlot, snapshot: GymOsSnapshot, nextExercise: string, completed: number, total: number) {
   if (slot === 'briefing') return {
-    subject: `MORNING BRIEF + GYM // ${snapshot.todayTemplate.name.toUpperCase()}`,
-    headline: 'Today’s session is locked in.',
-    directive: `Train ${snapshot.todayTemplate.focus}. Review your brief and previous numbers below, and execute without overthinking.`,
+    subject: `VIRA · Morning & Training Brief: ${snapshot.todayTemplate.name}`,
+    badge: 'Gym Briefing',
+    tone: 'emerald' as const,
+    headline: `Today’s session is set: ${snapshot.todayTemplate.name}.`,
+    directive: `I’ve pulled your target split (${snapshot.todayTemplate.focus}) and your previous working numbers below so you can walk in calm and focused without guessing weights.`,
+    butlerNote: 'Warm up the joints patiently on set one, keep the eccentric clean, and remember — consistency beats heroics by a wide margin.',
   };
   if (slot === 'launch') return {
-    subject: `MOVE NOW // ${snapshot.todayTemplate.name.toUpperCase()} // START IN 5`,
-    headline: 'Five minutes. Move.',
-    directive: `Close what you are doing, take the gym kit, and begin ${nextExercise}. The starting decision has already been made.`,
+    subject: `VIRA · Gym in 5m: ${snapshot.todayTemplate.name}`,
+    badge: 'Session Starting',
+    tone: 'blue' as const,
+    headline: 'Five minutes out — kit up cleanly.',
+    directive: `Close the open tabs for now, grab your water, and open with ${nextExercise}. The hardest half of training is simply stepping onto the floor.`,
+    butlerNote: 'Put the phone on Focus, trust the weights listed below, and enjoy the session.',
   };
   if (slot === 'checkpoint-1') return {
-    subject: `[${completed}/${total} SETS] CHECKPOINT 1/3 // ${snapshot.todayTemplate.name.toUpperCase()}`,
-    headline: 'Opening checkpoint.',
-    directive: `Log the work already completed. Next movement: ${nextExercise}. Keep the reps controlled and record pain instead of ignoring it.`,
+    subject: `VIRA · Gym Checkpoint 1/3 (${completed}/${total} sets)`,
+    badge: 'Checkpoint 1/3',
+    tone: 'blue' as const,
+    headline: 'Opening pace check.',
+    directive: `Tap in the sets already behind you when you catch your breath. Up next: ${nextExercise}. Clean reps first; ego weights later.`,
+    butlerNote: 'If anything feels sticky or tweaky today, log the pain score honestly so I adjust future loads instead of compounding strain.',
   };
   if (slot === 'checkpoint-2') return {
-    subject: `[${completed}/${total} SETS] CHECKPOINT 2/3 // HOLD THE STANDARD`,
-    headline: 'Half-time audit.',
-    directive: `You have logged ${completed} of ${total} target working sets. Continue with ${nextExercise}; do not trade form and useful tension for rushed volume.`,
+    subject: `VIRA · Gym Checkpoint 2/3 (${completed}/${total} sets)`,
+    badge: 'Halfway Check',
+    tone: 'indigo' as const,
+    headline: 'Halfway through — steady posture.',
+    directive: `You have ${completed} of ${total} target working sets logged. Next movement in queue: ${nextExercise}. Keep rest strict enough to stay warm, long enough to lift well.`,
+    butlerNote: 'Quality tension builds far more than rushed junk volume.',
   };
   if (slot === 'checkpoint-3') return {
-    subject: `[${completed}/${total} SETS] CHECKPOINT 3/3 // CLOSE THE SESSION`,
-    headline: 'Final working block.',
-    directive: `Finish the remaining quality sets beginning with ${nextExercise}. No junk volume. Every completed set must exist in VIRA.`,
+    subject: `VIRA · Closing Block (${completed}/${total} sets)`,
+    badge: 'Final Block',
+    tone: 'amber' as const,
+    headline: 'Final working stretch.',
+    directive: `Finish cleanly starting with ${nextExercise}. Keep form crisp on the fatigue sets and save a little energy for recovery tonight.`,
+    butlerNote: 'Once your last rep lands, hit finish in Gym OS while rest-time accuracy is still fresh.',
   };
   return {
-    subject: `DEBRIEF REQUIRED // ${snapshot.todayTemplate.name.toUpperCase()} // LOG THE RESULT`,
-    headline: snapshot.todaySession?.status === 'completed' ? 'Session closed. Review the evidence.' : 'Training time is over. Close the record.',
+    subject: `VIRA · Session Debrief: ${snapshot.todayTemplate.name}`,
+    badge: 'Post-Workout',
+    tone: 'emerald' as const,
+    headline: snapshot.todaySession?.status === 'completed'
+      ? 'Nicely handled. Session closed and logged.'
+      : 'Training window closed — seal the record.',
     directive: snapshot.todaySession?.status === 'completed'
-      ? `Your session is marked complete with ${completed} working sets. Review pain, mental fatigue and notes while the details are still accurate.`
-      : `Open VIRA now. Log missing sets, duration, post-workout pain, mental fatigue and what changed during the session. Unrecorded work cannot guide the next progression.`,
+      ? `You closed today’s ${snapshot.todayTemplate.name} session with ${completed} working sets. Note soreness, energy, and anything worth remembering while it is fresh.`
+      : `Log any remaining sets, post-session soreness, and mental fatigue in Gym OS. What isn't recorded won't inform next week's progression.`,
+    butlerNote: 'Hydrate, get proper protein in tonight, and take pride in having shown up.',
   };
 }
 
@@ -137,7 +166,7 @@ async function performanceFor(snapshot: GymOsSnapshot, exerciseName: string): Pr
   return previous ? { label: `Last · ${previous.date}`, sets: previous.sets } : null;
 }
 
-async function buildMorningBrief(snapshot: GymOsSnapshot): Promise<{ html: string; text: string }> {
+async function buildMorningBriefBullets(snapshot: GymOsSnapshot): Promise<string[]> {
   try {
     const [finance, tasks] = await Promise.all([
       getFinanceData('default-user').catch(() => null),
@@ -150,7 +179,7 @@ async function buildMorningBrief(snapshot: GymOsSnapshot): Promise<{ html: strin
       .map((t) => `${t.startTime} ${t.title}`);
 
     const moneyLine = finance && !finance.isMock
-      ? `Spent ₹${finance.totalSpent.toLocaleString('en-IN')} / ₹${finance.totalBudget.toLocaleString('en-IN')}${typeof finance.liquidBalance === 'number' ? ` · Bank cash: ₹${finance.liquidBalance.toLocaleString('en-IN')}` : ''}`
+      ? `Spent ${formatInrWhole(finance.totalSpent)} / ${formatInrWhole(finance.totalBudget)}${typeof finance.liquidBalance === 'number' ? ` · Bank buffer ${formatInrWhole(finance.liquidBalance)}` : ''}`
       : null;
 
     let bullets: string[] = [];
@@ -165,19 +194,19 @@ async function buildMorningBrief(snapshot: GymOsSnapshot): Promise<{ html: strin
         signal: AbortSignal.timeout(12_000),
         body: JSON.stringify({
           model: process.env.OPENAI_FINANCE_MODEL || 'gpt-4o-mini',
-          temperature: 0.3,
+          temperature: 0.35,
           response_format: { type: 'json_object' },
           messages: [
             {
               role: 'system',
               content:
-                'Write a 20-second morning brief for someone with ADHD. Return JSON: { "bullets": ["Gym: ...", "Money: ...", "Today: ..."] } — max 18 words per bullet, punchy and direct.',
+                'You are VIRA, a calm, smart, witty, caring personal butler. Write a 20-second morning brief for someone who likes focus without clutter. Return JSON: { "bullets": ["Gym: ...", "Money: ...", "Focus: ..."] } — max 18 words per bullet, sharp and warm.',
             },
             {
               role: 'user',
               content: JSON.stringify({
                 gym: `${snapshot.todayTemplate.name} (${snapshot.todayTemplate.focus}) at ${snapshot.profile.trainingStartTime}`,
-                money: moneyLine ?? 'Fold unavailable',
+                money: moneyLine ?? 'Open Finance to review month spend',
                 tasks: openTasks,
               }),
             },
@@ -198,69 +227,131 @@ async function buildMorningBrief(snapshot: GymOsSnapshot): Promise<{ html: strin
 
     if (bullets.length === 0) {
       bullets = [
-        `Gym at ${time12(snapshot.profile.trainingStartTime)}: ${snapshot.todayTemplate.name} (${snapshot.todayTemplate.exercises.length} movements).`,
-        moneyLine ? `Money: ${moneyLine}.` : 'Money: open Finance to review today’s budget.',
-        openTasks.length ? `Top task: ${openTasks.join(' · ')}` : 'No extra tasks blocked — focus on training & core work.',
+        `Training: ${snapshot.todayTemplate.name} at ${time12(snapshot.profile.trainingStartTime)} (${snapshot.todayTemplate.exercises.length} movements).`,
+        moneyLine ? `Money: ${moneyLine}.` : 'Money: Ledger ready whenever you want to glance at Finance.',
+        openTasks.length ? `Top Focus: ${openTasks.join(' · ')}` : 'Focus: Clean runway — execute your primary sprint before distractions arrive.',
       ];
     }
 
-    const htmlList = bullets.map((b) => `<li style="margin:6px 0;color:#e5e9dc">${escapeHtml(b)}</li>`).join('');
-    const html = `<div style="background:#141a10;border:1px solid #303823;padding:16px 18px;margin-bottom:18px"><div style="color:#b5dc42;font-size:11px;letter-spacing:2px;font-weight:700;margin-bottom:6px">20-SECOND MORNING BRIEF</div><ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.5">${htmlList}</ul></div>`;
-    const text = `20-SECOND MORNING BRIEF\n${bullets.map((b) => `- ${b}`).join('\n')}\n\n`;
-    return { html, text };
+    return bullets;
   } catch {
-    return { html: '', text: '' };
+    return [];
   }
 }
 
-async function emailContent(slot: GymReminderSlot, snapshot: GymOsSnapshot): Promise<{ subject: string; html: string; text: string }> {
+export async function buildGymEmailPayload(
+  slot: GymReminderSlot,
+  snapshot: GymOsSnapshot,
+  now = new Date(),
+  forcedMood?: ViraMoodReport | null,
+): Promise<{ subject: string; emailInput: ViraEmailInput }> {
+  const ist = getIstCalendarContext(now);
+  const mood =
+    forcedMood !== undefined
+      ? forcedMood
+      : await getViraMoodReport({ generateRewards: slot === 'briefing', now }).catch(() => null);
   const total = snapshot.todayTemplate.exercises.reduce((sum, exercise) => sum + exercise.targetSets, 0);
   const completed = snapshot.todaySession?.sets.filter((set) => !set.warmup).length ?? 0;
   const nextExercise = snapshot.todayTemplate.exercises.find((exercise) => {
     const logged = snapshot.todaySession?.sets.filter((set) => !set.warmup && set.exerciseName.toLowerCase() === exercise.name.toLowerCase()).length ?? 0;
     return logged < exercise.targetSets;
   })?.name ?? 'session debrief';
+
   const copy = phaseCopy(slot, snapshot, nextExercise, completed, total);
-  const morningBrief = slot === 'briefing' ? await buildMorningBrief(snapshot) : { html: '', text: '' };
-  const percent = total ? Math.min(100, Math.round(completed / total * 100)) : 100;
+  const morningBullets = slot === 'briefing' ? await buildMorningBriefBullets(snapshot) : [];
+  const percent = total ? Math.min(100, Math.round((completed / total) * 100)) : 100;
   const muscles = Array.from(new Set(snapshot.todayTemplate.exercises.map((exercise) => exercise.muscleGroup))).join(' · ');
+
   const performances = new Map(await Promise.all(snapshot.todayTemplate.exercises.map(async (exercise) => [
     exercise.name.toLowerCase(),
     await performanceFor(snapshot, exercise.name),
   ] as const)));
-  const rows = snapshot.todayTemplate.exercises.map((exercise, index) => {
+
+  const exerciseRows: ViraMailRowItem[] = snapshot.todayTemplate.exercises.map((exercise, index) => {
     const performance = performances.get(exercise.name.toLowerCase());
     const setLine = performance?.sets.map((set) => `${set.weightKg}kg × ${set.reps} @RIR${set.rir}`).join(' · ') ?? 'No prior working-set record';
-    return `<tr><td style="padding:14px 10px;border-bottom:1px solid #293020;color:#77806e;font-size:12px">${String(index + 1).padStart(2, '0')}</td><td style="padding:14px 10px;border-bottom:1px solid #293020"><strong style="color:#f2f3e8">${escapeHtml(exercise.name)}</strong><div style="color:#8f9786;font-size:12px;margin-top:4px">${escapeHtml(exercise.muscleGroup)} · ${exercise.targetSets} × ${exercise.minReps}-${exercise.maxReps} · ${exercise.restSeconds}s rest</div><div style="color:#b5dc42;font-size:12px;margin-top:6px">${escapeHtml(performance?.label ?? 'Last')}: ${escapeHtml(setLine)}</div></td></tr>`;
-  }).join('');
+    return {
+      label: `${String(index + 1).padStart(2, '0')}. ${exercise.name}`,
+      detail: `${exercise.muscleGroup} · ${exercise.targetSets} × ${exercise.minReps}-${exercise.maxReps} reps · ${exercise.restSeconds}s rest`,
+      accentText: `${performance?.label ?? 'Last'}: ${setLine}`,
+    };
+  });
+
   const schedule = gymReminderSchedule(snapshot.profile);
   const scheduleLine = schedule.map((item) => `${time12(item.time)} ${item.label}`).join(' · ');
-  const rawHost = process.env.VERA_PUBLIC_URL || process.env.VERA_BASE_URL
-    || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : null)
-    || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null)
-    || 'https://vira-two-tau.vercel.app';
-  const host = rawHost.startsWith('http://') || rawHost.startsWith('https://') ? rawHost : `https://${rawHost}`;
-  const appUrl = `${host.replace(/\/$/, '')}/gym`;
-  const html = `<!doctype html><html><body style="margin:0;background:#080a07;color:#f2f3e8;font-family:Arial,sans-serif"><div style="max-width:720px;margin:0 auto;padding:34px 18px"><div style="color:#b5dc42;font-size:12px;letter-spacing:3px;font-weight:800">VIRA // GYM COMMAND</div><h1 style="font-size:30px;line-height:1.05;margin:12px 0 8px">${escapeHtml(copy.headline)}</h1><p style="color:#9aa18f;line-height:1.65;margin:0 0 22px">${escapeHtml(copy.directive)}</p>${morningBrief.html}<div style="background:#12160f;border:1px solid #303823;border-left:4px solid #b5dc42;padding:18px;margin-bottom:18px"><div style="color:#f0ad45;font-size:11px;letter-spacing:2px">TARGET MUSCLES</div><div style="font-size:19px;font-weight:800;margin-top:7px">${escapeHtml(snapshot.todayTemplate.focus)}</div><div style="color:#8f9786;margin-top:6px">${escapeHtml(muscles)}</div></div><div style="display:flex;justify-content:space-between;color:#9aa18f;font-size:12px;margin-bottom:7px"><span>WORKING-SET PROGRESS</span><strong style="color:#f2f3e8">${completed}/${total} · ${percent}%</strong></div><div style="height:10px;background:#293020;margin-bottom:22px"><div style="height:10px;width:${percent}%;background:#b5dc42"></div></div><table role="presentation" style="width:100%;border-collapse:collapse;background:#10140d;border:1px solid #293020">${rows}</table><div style="margin-top:20px;padding:15px;background:#171b12;color:#9aa18f;font-size:12px;line-height:1.6"><strong style="color:#f0ad45">SEQUENCE</strong><br>${escapeHtml(scheduleLine)}</div><a href="${escapeHtml(appUrl)}" style="display:block;margin-top:18px;background:#b5dc42;color:#11150d;padding:15px;text-align:center;text-decoration:none;font-size:12px;font-weight:900;letter-spacing:2px">OPEN GYM OS →</a><p style="color:#5d6554;font-size:11px;margin-top:18px">Asia/Kolkata · Duplicate-safe dispatch · Gmail first, Resend fallback</p></div></body></html>`;
-  const exerciseText = snapshot.todayTemplate.exercises.map((exercise, index) => {
-    const performance = performances.get(exercise.name.toLowerCase());
-    const sets = performance?.sets.map((set) => `${set.weightKg}kg x ${set.reps} @RIR${set.rir}`).join(' | ') ?? 'No prior record';
-    return `${index + 1}. ${exercise.name} — ${exercise.muscleGroup} — ${exercise.targetSets} x ${exercise.minReps}-${exercise.maxReps}\n   ${performance?.label ?? 'Last'}: ${sets}`;
-  }).join('\n');
-  const text = `VIRA GYM COMMAND\n\n${morningBrief.text}${copy.headline}\n${copy.directive}\n\nMUSCLES: ${snapshot.todayTemplate.focus}\nPROGRESS: ${completed}/${total} working sets (${percent}%)\n\n${exerciseText}\n\nSEQUENCE: ${scheduleLine}\n\nOPEN GYM OS: ${appUrl}`;
-  return { subject: copy.subject, html, text };
+
+  const sections: ViraMailSection[] = [
+    ...(morningBullets.length ? [{ title: 'Morning Snapshot', bullets: morningBullets }] : []),
+    {
+      title: `Session Blueprint · ${snapshot.todayTemplate.focus}`,
+      rows: exerciseRows,
+    },
+    {
+      title: 'Check-In Rhythm',
+      paragraphs: [scheduleLine],
+    },
+  ];
+
+  const emailInput: ViraEmailInput = {
+    previewText: `${snapshot.todayTemplate.name} (${completed}/${total} sets) — ${copy.directive}`,
+    badge: copy.badge,
+    timestampLabel: ist.time12,
+    tone: copy.tone,
+    headline: copy.headline,
+    lead: `${butlerGreeting(ist.minutesOfDay)} ${copy.directive}`,
+    metrics: [
+      {
+        label: 'Split',
+        value: snapshot.todayTemplate.name,
+        detail: muscles.slice(0, 32),
+      },
+      {
+        label: 'Working Sets',
+        value: `${completed}/${total}`,
+        detail: `${percent}% complete`,
+      },
+      {
+        label: 'Up Next',
+        value: nextExercise.slice(0, 22),
+        detail: time12(snapshot.profile.trainingStartTime),
+      },
+    ],
+    progress: {
+      label: 'Session Completion',
+      valueLabel: `${completed} / ${total} working sets (${percent}%)`,
+      percent,
+      tone: copy.tone,
+    },
+    sections,
+    butlerNote: copy.butlerNote,
+    mood,
+    primaryCta: {
+      label: 'Open Gym OS →',
+      href: viraAppUrl('/gym'),
+    },
+    secondaryCta: {
+      label: 'Ask VIRA About Form / Swaps',
+      href: viraAppUrl('/vira'),
+    },
+    footerNote: `VIRA · Gym OS · ${snapshot.date} · Asia/Kolkata`,
+  };
+
+  return { subject: adaptSubjectToMood(copy.subject, mood), emailInput };
+}
+
+async function emailContent(slot: GymReminderSlot, snapshot: GymOsSnapshot): Promise<{ subject: string; html: string; text: string }> {
+  const { subject, emailInput } = await buildGymEmailPayload(slot, snapshot);
+  const rendered = await renderViraEmail(emailInput);
+  return { subject, html: rendered.html, text: rendered.text };
 }
 
 async function deliver(input: { to: string; subject: string; html: string; text: string }): Promise<DeliveryResult> {
-  const gmail = await sendWithConnectedGmail(input);
-  if (gmail.sent) return { sent: true, provider: 'gmail' };
-  const apiKey = process.env.RESEND_API_KEY;
-  if (!apiKey) return { sent: false, error: gmail.error ?? 'Connected Gmail is unavailable and RESEND_API_KEY is not configured.' };
-  const response = await new Resend(apiKey).emails.send({
-    from: process.env.REMINDER_FROM_EMAIL || 'VIRA Gym <onboarding@resend.dev>',
-    to: [input.to], subject: input.subject, html: input.html, text: input.text,
-  });
-  return response.error ? { sent: false, error: response.error.message } : { sent: true, provider: 'resend' };
+  const result = await sendViraMail(input);
+  return {
+    sent: result.sent,
+    provider: result.provider,
+    error: result.error,
+  };
 }
 
 async function synchronizeTask(snapshot: GymOsSnapshot) {

@@ -329,3 +329,38 @@
   .footer { flex-direction: column; }
   .heatmapCard .cardHeaderCompact { flex-direction: column; }
 }
+
+/* ── Apple Glassmorphism Integration ────────────────────────────────────────── */
+:global([data-ui-theme="apple-glass"]) .shell,
+:global([data-ui-theme="apple-glass-dark"]) .shell {
+  --gym-bg: transparent;
+  --gym-panel: var(--bg-panel);
+  --gym-panel-2: var(--bg-inset);
+  --gym-border: var(--border-default);
+  --gym-border-soft: var(--border-subtle);
+  --gym-text: var(--text-primary);
+  --gym-muted: var(--text-muted);
+  --gym-dim: var(--text-dim);
+  --gym-lime: var(--lime);
+  --gym-amber: var(--amber);
+  --gym-blue: var(--blue);
+}
+
+:global([data-ui-theme="apple-glass"]) .header,
+:global([data-ui-theme="apple-glass-dark"]) .header {
+  background: var(--bg-header);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+
+:global([data-ui-theme="apple-glass"]) .commandStrip,
+:global([data-ui-theme="apple-glass-dark"]) .commandStrip,
+:global([data-ui-theme="apple-glass"]) .weekSection,
+:global([data-ui-theme="apple-glass-dark"]) .weekSection,
+:global([data-ui-theme="apple-glass"]) .card,
+:global([data-ui-theme="apple-glass-dark"]) .card {
+  border-radius: var(--panel-radius);
+  box-shadow: var(--panel-shadow);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}

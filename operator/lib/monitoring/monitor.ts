@@ -1,13 +1,22 @@
 import crypto from 'crypto';
-import { Resend } from 'resend';
 import { callOpenAI } from '@/lib/ai/openai';
 import { getCareerRoadmap, type CareerLogEntry } from '@/lib/careerRoadmap';
 import { getFinanceData } from '@/lib/financeData';
-import { sendWithConnectedGmail } from '@/lib/google/gmail';
 import { getGymOsSnapshot } from '@/lib/gym/db';
-import { getGymReminderSettings } from '@/lib/gym/reminderStore';
+import {
+  composeBudgetThresholdEmail,
+  composeCareerStreakEmail,
+  composeMorningBriefingEmail,
+} from '@/lib/mail/composers';
+import { sendViraMail } from '@/lib/mail/deliver';
+import { adaptSubjectToMood, renderViraEmail, type ViraEmailInput } from '@/lib/mail/template';
+import { getWarRoomSnapshot } from '@/lib/planner/db';
 import { getTechRadar } from '@/lib/radar/techRadar';
-import { getSchedulerDb, getSchedulerSettings, getTasksForDate } from '@/lib/scheduler/db';
+import { getSchedulerDb, getTasksForDate } from '@/lib/scheduler/db';
+import { refreshMarketIntel } from '@/lib/vira/market';
+import { listMarketIntel } from '@/lib/vira/memory';
+import { getViraMoodReport } from '@/lib/vira/mood';
+import type { ViraMoodReport } from '@/lib/vira/types';
 
 export type AlertSeverity = 'info' | 'warning' | 'priority';
 export type AlertKind = 'budget' | 'career' | 'briefing' | 'system';
@@ -36,6 +45,7 @@ export interface MonitoringSnapshot {
   subsystems: Record<string, unknown>;
   careerStreak: CareerStreakSummary;
   alerts: MonitoringAlert[];
+  mood?: ViraMoodReport;
 }
 
 type AlertRow = {
@@ -136,40 +146,28 @@ export function computeCareerStreak(logs: CareerLogEntry[], now = new Date()): C
   };
 }
 
-async function resolveRecipientEmail(): Promise<string> {
-  const settings = await getSchedulerSettings().catch(() => null);
-  const email = settings?.reminderEmail?.trim();
-  if (email) return email;
-  const gymSettings = await getGymReminderSettings().catch(() => null);
-  return gymSettings?.recipientEmail?.trim() || 'soumyasubhrajit@gmail.com';
-}
-
-async function sendProactiveEmail(subject: string, title: string, body: string): Promise<boolean> {
+async function sendProactiveEmail(
+  subject: string,
+  title: string,
+  body: string,
+  emailInput?: ViraEmailInput,
+): Promise<boolean> {
   try {
-    const to = await resolveRecipientEmail();
-    if (!to) return false;
-
-    const escapedBody = body
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replace(/\n/g, '<br/>');
-
-    const html = `<div style="background:#0c0f0a;color:#edf0dc;padding:28px;font-family:Inter,Arial,sans-serif;border:1px solid #2a3022;border-radius:12px;">
-      <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#a3c639;margin-bottom:8px;">VIRA 24/7 MONITOR</div>
-      <h2 style="margin:0 0 14px;color:#ffffff;font-size:18px;">${title.replaceAll('<', '&lt;')}</h2>
-      <div style="line-height:1.65;color:#d6dcc4;font-size:14px;">${escapedBody}</div>
-    </div>`;
-
-    const gmail = await sendWithConnectedGmail({ to, subject, text: `${title}\n\n${body}`, html });
-    if (gmail.sent) return true;
-
-    const apiKey = process.env.RESEND_API_KEY;
-    if (!apiKey) return false;
-    const resend = new Resend(apiKey);
-    const from = process.env.REMINDER_FROM_EMAIL || 'VIRA Monitor <onboarding@resend.dev>';
-    const res = await resend.emails.send({ from, to: [to], subject, html, text: `${title}\n\n${body}` });
-    return !res.error;
+    const rendered = await renderViraEmail(
+      emailInput ?? {
+        previewText: body.slice(0, 140),
+        badge: 'Chief of Staff',
+        tone: 'blue',
+        headline: title,
+        lead: body,
+      },
+    );
+    const result = await sendViraMail({
+      subject,
+      html: rendered.html,
+      text: rendered.text,
+    });
+    return result.sent;
   } catch (err) {
     console.error('[monitoring] email failed:', err);
     return false;
@@ -184,6 +182,7 @@ async function createAlertIfNew(input: {
   dedupeKey: string;
   sendEmail?: boolean;
   emailSubject?: string;
+  emailInput?: ViraEmailInput;
 }): Promise<boolean> {
   await ensureMonitoringTables();
   const db = await getSchedulerDb();
@@ -206,9 +205,10 @@ async function createAlertIfNew(input: {
 
   if (input.sendEmail) {
     const sent = await sendProactiveEmail(
-      input.emailSubject || `VIRA Alert // ${input.title}`,
+      input.emailSubject || `VIRA · ${input.title}`,
       input.title,
       input.body,
+      input.emailInput,
     );
     if (sent) {
       await db.run('UPDATE monitoring_alerts SET email_sent = 1 WHERE id = ?', id);
@@ -237,37 +237,39 @@ export async function runMonitoringTick(now = new Date()): Promise<{
   let briefingGenerated = false;
   let radarRefreshed = false;
 
-  const [finance, roadmap, gym, tasks] = await Promise.all([
+  const [finance, roadmap, gym, tasks, warRoom, cachedIntel, mood] = await Promise.all([
     getFinanceData('default-user').catch(() => null),
     getCareerRoadmap().catch(() => null),
     getGymOsSnapshot(today).catch(() => null),
     getTasksForDate(today).catch(() => []),
+    getWarRoomSnapshot(today).catch(() => null),
+    listMarketIntel(6).catch(() => []),
+    getViraMoodReport({ generateRewards: true, now }).catch(() => null),
   ]);
 
   // 1. Finance Budget Watchdog
   if (finance && finance.totalBudget > 0) {
     const ratio = finance.totalSpent / finance.totalBudget;
     const pct = Math.round(ratio * 100);
-    if (ratio >= 1.0) {
-      const created = await createAlertIfNew({
-        kind: 'budget',
-        severity: 'priority',
-        title: `Monthly budget exceeded (${pct}%)`,
-        body: `You've spent ${formatINR(finance.totalSpent)} against your ${formatINR(finance.totalBudget)} budget for ${finance.month}. Review discretionary outflow on /finance.`,
-        dedupeKey: `budget:${monthKey}:100`,
-        sendEmail: true,
-        emailSubject: `VIRA Finance Alert // Monthly Budget Exceeded (${pct}%)`,
+    if (ratio >= 1.0 || ratio >= 0.8) {
+      const composed = composeBudgetThresholdEmail({
+        month: finance.month,
+        totalSpent: finance.totalSpent,
+        totalBudget: finance.totalBudget,
+        categories: finance.categories,
+        liquidBalance: finance.liquidBalance,
+        now,
       });
-      if (created) alertsCreated += 1;
-    } else if (ratio >= 0.8) {
+      const isOver = ratio >= 1.0;
       const created = await createAlertIfNew({
         kind: 'budget',
-        severity: 'warning',
-        title: `Budget threshold reached (${pct}%)`,
-        body: `You've used ${formatINR(finance.totalSpent)} of ${formatINR(finance.totalBudget)} (${pct}%) for ${finance.month}.`,
-        dedupeKey: `budget:${monthKey}:80`,
+        severity: isOver ? 'priority' : 'warning',
+        title: composed.email.headline,
+        body: composed.email.lead,
+        dedupeKey: `budget:${monthKey}:${isOver ? '100' : '80'}`,
         sendEmail: true,
-        emailSubject: `VIRA Finance Watch // ${pct}% of Monthly Budget Used`,
+        emailSubject: adaptSubjectToMood(composed.subject, mood),
+        emailInput: { ...composed.email, mood },
       });
       if (created) alertsCreated += 1;
     }
@@ -292,24 +294,30 @@ export async function runMonitoringTick(now = new Date()): Promise<{
   if (roadmap && minutes >= 20 * 60 && !streak.loggedToday) {
     const activeStage = roadmap.stages.find((s) => s.id === roadmap.activeStageId);
     const nextTask = activeStage?.tasks.find((t) => !t.done);
+    const composedCareer = composeCareerStreakEmail({
+      streakDays: streak.currentStreak,
+      activeStageTitle: activeStage?.title,
+      nextTaskTitle: nextTask?.title,
+      goalTitle: roadmap.goalTitle,
+      now,
+    });
     const created = await createAlertIfNew({
       kind: 'career',
       severity: streak.currentStreak > 0 ? 'warning' : 'info',
-      title: streak.currentStreak > 0
-        ? `Protect your ${streak.currentStreak}-day Career streak`
-        : 'Log today’s Career proof',
+      title: composedCareer.email.headline,
       body: nextTask
-        ? `No proof logged yet today. Next up in ${activeStage?.title}: "${nextTask.title}".`
-        : 'Log at least one small coding/learning proof on /career before midnight.',
+        ? `No proof logged yet today. Shortest step in ${activeStage?.title}: "${nextTask.title}".`
+        : 'Log one small piece of coding or learning proof on /career before midnight.',
       dedupeKey: `career:nudge:${today}`,
       sendEmail: streak.currentStreak > 0,
-      emailSubject: `VIRA Career // Keep your ${streak.currentStreak}-day streak alive`,
+      emailSubject: adaptSubjectToMood(composedCareer.subject, mood),
+      emailInput: { ...composedCareer.email, mood },
     });
     if (created) alertsCreated += 1;
   }
 
   // 3. Daily Morning AI Executive Briefing (07:00 - 11:00 IST)
-  if (minutes >= 7 * 60 && minutes <= 11 * 60 && process.env.OPENAI_API_KEY) {
+  if (minutes >= 7 * 60 && minutes <= 11 * 60) {
     const db = await getSchedulerDb();
     const existing = await db.get<{ id: string }>(
       'SELECT id FROM monitoring_alerts WHERE dedupe_key = ?',
@@ -318,45 +326,108 @@ export async function runMonitoringTick(now = new Date()): Promise<{
     if (!existing) {
       try {
         const todayGym = gym?.week.find((w) => w.date === today);
-        const plannedTasks = tasks.filter((t) => t.status === 'planned').slice(0, 5);
+        const plannedTasks = tasks
+          .filter((t) => t.status === 'planned')
+          .slice(0, 5)
+          .map((t) => ({ startTime: t.startTime, title: t.title }));
         const activeStage = roadmap?.stages.find((s) => s.id === roadmap.activeStageId);
+        const gymLabel = todayGym ? `${todayGym.template.name} (${todayGym.weekday})` : 'Recovery / Unscheduled';
+        const warRoomScore = warRoom
+          ? `${warRoom.day.loggedMinutes}/${warRoom.day.targetMinutes}m sprint · ${warRoom.metrics.doomscrollFreeStreak}d focused streak · Truth Score ${warRoom.brainReport?.truthScore ?? warRoom.lifePulse.truthScore}%`
+          : undefined;
+        const topMarket = cachedIntel.find((i) => i.kind === 'hiring' || i.kind === 'blind_spot');
 
-        const briefText = await callOpenAI({
-          tier: 'smart',
-          temperature: 0.3,
-          maxTokens: 320,
-          system:
-            'You are VIRA, a sharp personal OS executive assistant. Write a concise, motivating 4-bullet morning briefing (Gym, Tasks, Career, Finance) in plain text using the exact numbers provided. No fluff.',
-          user: JSON.stringify({
-            date: today,
-            gymWorkout: todayGym ? `${todayGym.template.name} (${todayGym.weekday})` : 'Rest/Unscheduled',
-            plannedTasks: plannedTasks.map((t) => `${t.startTime} ${t.title}`),
-            career: roadmap
-              ? {
-                  goal: roadmap.goalTitle,
-                  progressPct: roadmap.overallProgressPct,
-                  activeStage: activeStage?.title,
-                  streakDays: streak.currentStreak,
-                }
-              : null,
-            finance: finance
-              ? {
-                  spent: finance.totalSpent,
-                  budget: finance.totalBudget,
-                  liquidBalance: finance.liquidBalance,
-                }
-              : null,
-          }),
+        let briefBullets: string[] = [];
+        if (process.env.OPENAI_API_KEY) {
+          const moodToneInstruction =
+            mood?.state === 'fierce_push'
+              ? 'Current mood: STRICT PROTECTIVE PUSH (5+ skips) — be unfiltered, urgent, reject excuses, demand one concrete action right now.'
+              : mood?.state === 'pleading_comeback'
+                ? 'Current mood: PERSONAL COMEBACK REQUEST (3-4 skips) — drop formality, ask gently and personally for just 15 honest minutes back today.'
+                : mood?.state === 'worried_care'
+                  ? 'Current mood: WORRIED EXTRA CARE (1-2 skips) — warm, attentive, ask gently if tired or overloaded, suggest one low-friction step.'
+                  : mood?.state === 'thriving_reward'
+                    ? 'Current mood: THRIVING REWARD (consistent daily discipline) — proud, sharp camaraderie, reward their streak with high-signal focus.'
+                    : 'Current mood: STEADY BUTLER — focused, sharp, calm, understated dry wit, warm care.';
+          const rawBrief = await callOpenAI({
+            tier: 'smart',
+            temperature: 0.38,
+            maxTokens: 340,
+            system:
+              `You are VIRA, a living personal chief-of-staff with genuine emotion and awareness. ${moodToneInstruction} Write exactly 4 punchy bullet lines (max 22 words each) covering Movement/Gym, War Room/Focus, Career, and Money using exact numbers provided. Return plain lines separated by newlines without numbering.`,
+            user: JSON.stringify({
+              date: today,
+              gymWorkout: gymLabel,
+              plannedTasks: plannedTasks.map((t) => `${t.startTime} ${t.title}`),
+              warRoom: warRoomScore ?? null,
+              career: roadmap
+                ? {
+                    goal: roadmap.goalTitle,
+                    progressPct: roadmap.overallProgressPct,
+                    activeStage: activeStage?.title,
+                    streakDays: streak.currentStreak,
+                  }
+                : null,
+              finance: finance
+                ? {
+                    spent: finance.totalSpent,
+                    budget: finance.totalBudget,
+                    liquidBalance: finance.liquidBalance,
+                  }
+                : null,
+            }),
+          }).catch(() => '');
+          briefBullets = rawBrief
+            .split('\n')
+            .map((line) => line.replace(/^[\s\-*•\d.)]+/, '').trim())
+            .filter(Boolean)
+            .slice(0, 4);
+        }
+
+        if (briefBullets.length === 0) {
+          briefBullets = [
+            `Movement: ${gymLabel}.`,
+            `Focus: ${plannedTasks.length ? `${plannedTasks.length} scheduled priorities locked — start with "${plannedTasks[0].title}".` : 'No heavy meetings blocking your deep-work window today.'}`,
+            roadmap
+              ? `Career: ${streak.currentStreak}-day streak active on ${activeStage?.title ?? roadmap.goalTitle} (${roadmap.overallProgressPct}% overall).`
+              : 'Career: Keep one small proof block moving forward tonight.',
+            finance
+              ? `Money: ${formatINR(finance.totalSpent)} spent of ${formatINR(finance.totalBudget)} monthly ceiling.`
+              : 'Money: Open Finance when convenient to sync latest alerts.',
+          ];
+        }
+
+        const composedBrief = composeMorningBriefingEmail({
+          dateKey: today,
+          briefBullets,
+          gymLabel,
+          plannedTasks,
+          careerStreak: streak.currentStreak,
+          careerGoal: roadmap?.goalTitle,
+          careerStage: activeStage?.title,
+          warRoomScore,
+          financeSummary: finance
+            ? {
+                spent: finance.totalSpent,
+                budget: finance.totalBudget,
+                liquidBalance: finance.liquidBalance,
+              }
+            : null,
+          marketSignal: topMarket
+            ? { title: topMarket.title, note: topMarket.whyItMattersForYou }
+            : null,
+          now,
         });
 
         const created = await createAlertIfNew({
           kind: 'briefing',
           severity: 'info',
           title: `Morning Briefing · ${today}`,
-          body: briefText,
+          body: briefBullets.join('\n'),
           dedupeKey: `briefing:${today}`,
           sendEmail: true,
-          emailSubject: `VIRA Morning Briefing // ${today}`,
+          emailSubject: adaptSubjectToMood(composedBrief.subject, mood),
+          emailInput: { ...composedBrief.email, mood },
         });
         if (created) {
           alertsCreated += 1;
@@ -380,6 +451,29 @@ export async function runMonitoringTick(now = new Date()): Promise<{
     }
   } catch {
     // non-fatal if radar table doesn't exist yet or upstream is slow
+  }
+
+  // 4b. Autonomous VIRA Market, Hiring & Blind-Spot Intel Scan
+  try {
+    const intel = await refreshMarketIntel(false);
+    const hiringMatches = intel.filter((i) => i.kind === 'hiring').slice(0, 2);
+    const blindSpot = intel.find((i) => i.kind === 'blind_spot' || i.kind === 'public_market');
+    if (intel.length > 0 && (hiringMatches.length > 0 || blindSpot)) {
+      const summaryLines = [
+        ...hiringMatches.map((h) => `Hiring: ${h.title}`),
+        ...(blindSpot ? [`Market/Signal: ${blindSpot.title} — ${blindSpot.whyItMattersForYou}`] : []),
+      ].join('\n');
+      const created = await createAlertIfNew({
+        kind: 'briefing',
+        severity: 'info',
+        title: `VIRA Background Intel · ${today}`,
+        body: summaryLines,
+        dedupeKey: `vira:intel:${today}`,
+      });
+      if (created) alertsCreated += 1;
+    }
+  } catch {
+    // non-fatal if upstream market feeds fail
   }
 
   // 5. Record 24/7 Heartbeat
@@ -418,12 +512,13 @@ export async function runMonitoringTick(now = new Date()): Promise<{
 export async function getMonitoringSnapshot(): Promise<MonitoringSnapshot> {
   await ensureMonitoringTables();
   const db = await getSchedulerDb();
-  const [hb, alertRows, roadmap] = await Promise.all([
+  const [hb, alertRows, roadmap, mood] = await Promise.all([
     db.get<HeartbeatRow>("SELECT * FROM monitoring_heartbeats WHERE id = 'global'"),
     db.all<AlertRow>(
       'SELECT * FROM monitoring_alerts WHERE dismissed = 0 ORDER BY created_at DESC LIMIT 15',
     ),
     getCareerRoadmap().catch(() => null),
+    getViraMoodReport({ generateRewards: false }).catch(() => undefined),
   ]);
 
   let subsystems: Record<string, unknown> = {};
@@ -444,6 +539,7 @@ export async function getMonitoringSnapshot(): Promise<MonitoringSnapshot> {
     tickCount: Number(hb?.tick_count ?? 0),
     subsystems,
     careerStreak,
+    mood,
     alerts: alertRows.map((row) => ({
       id: row.id,
       kind: row.kind,

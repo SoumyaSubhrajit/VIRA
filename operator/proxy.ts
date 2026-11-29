@@ -11,6 +11,8 @@ const PUBLIC_PATHS = new Set([
   '/api/gym/reminders/test',
   '/api/finance/dispatch',
   '/api/finance/import',
+  '/api/whatsapp/dispatch',
+  '/api/inngest',
   '/api/notion/sync',
   '/api/finance/device',
 ]);

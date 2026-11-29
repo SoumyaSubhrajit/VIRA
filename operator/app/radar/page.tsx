@@ -108,9 +108,9 @@ export default function TechRadarPage() {
   });
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div className="min-h-screen text-foreground">
       {/* Header */}
-      <header className="sticky top-0 z-20 border-b border-border bg-card/85 backdrop-blur-md">
+      <header className="glass-surface sticky top-0 z-20 border-b border-border bg-card/75 backdrop-blur-xl">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-5 py-3.5">
           <div className="flex items-center gap-3">
             <Link

@@ -1,0 +1,262 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  askSecondBrain,
+  generateDailySprintPlan,
+  generateSystemDesignDrill,
+  runSecondBrainAnalysis,
+  stressTestStartupIdea,
+} from '@/lib/planner/ai';
+import {
+  createJobApplication,
+  createStartupIdea,
+  deleteJobApplication,
+  deleteStartupIdea,
+  getWarRoomSnapshot,
+  istTodayKey,
+  updateJobApplicationStatus,
+  updateSystemDesignTopic,
+  updateWarRoomDay,
+} from '@/lib/planner/db';
+import type {
+  JobApplicationStatus,
+  SprintOutcome,
+  SystemDesignStatus,
+} from '@/lib/planner/types';
+import { createTask, deleteTask, getTask, updateTask } from '@/lib/scheduler/db';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+export async function GET(request: NextRequest) {
+  try {
+    const requestedDate = request.nextUrl.searchParams.get('date') ?? undefined;
+    const date =
+      requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
+        ? requestedDate
+        : istTodayKey();
+    const snapshot = await getWarRoomSnapshot(date);
+    return NextResponse.json(snapshot);
+  } catch (error) {
+    console.error('[api/planner GET]', error);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Failed to load War Room.' },
+      { status: 500 },
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as Record<string, unknown>;
+    const action = String(body.action ?? '');
+    const date =
+      typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+        ? body.date
+        : istTodayKey();
+
+    if (action === 'update_day') {
+      const patch = (body.patch ?? {}) as {
+        targetMinutes?: number;
+        loggedMinutes?: number;
+        block1Title?: string;
+        block1Minutes?: number;
+        block1Done?: boolean;
+        block1Proof?: string;
+        block2Title?: string;
+        block2Minutes?: number;
+        block2Done?: boolean;
+        block2Proof?: string;
+        block3Title?: string;
+        block3Minutes?: number;
+        block3Done?: boolean;
+        block3Proof?: string;
+        outcome?: SprintOutcome;
+        shippedNote?: string;
+        tomorrowLock?: string;
+      };
+
+      const snap = await getWarRoomSnapshot(date);
+      const nextB1Proof = (patch.block1Proof ?? snap.day.block1Proof).trim();
+      const nextB2Proof = (patch.block2Proof ?? snap.day.block2Proof).trim();
+      const nextB3Proof = (patch.block3Proof ?? snap.day.block3Proof).trim();
+
+      if (patch.block1Done === true && !nextB1Proof && snap.lifePulse.topicsUpdatedToday === 0) {
+        return NextResponse.json(
+          { error: 'Proof required: write 1 line on what System Design architecture/trade-off you solved (or update a System Design topic) before marking Block 1 Done.' },
+          { status: 400 },
+        );
+      }
+      if (patch.block2Done === true && !nextB2Proof && snap.day.loggedMinutes < 30) {
+        return NextResponse.json(
+          { error: 'Proof required: write what code/artifact you built (or log at least 30m on the sprint timer) before marking Block 2 Done.' },
+          { status: 400 },
+        );
+      }
+      if (patch.block3Done === true && !nextB3Proof && snap.lifePulse.jobsAppliedToday === 0) {
+        return NextResponse.json(
+          { error: 'Proof required: log at least 1 job application today (or enter specific outreach/YC note proof) before marking Block 3 Done.' },
+          { status: 400 },
+        );
+      }
+
+      const day = await updateWarRoomDay(date, patch);
+      return NextResponse.json({ ok: true, day });
+    }
+
+    if (action === 'run_brain_audit') {
+      const report = await runSecondBrainAnalysis(date);
+      return NextResponse.json({ ok: true, report });
+    }
+
+    if (action === 'ask_brain') {
+      const question = String(body.question ?? '');
+      const answer = await askSecondBrain(question);
+      return NextResponse.json({ ok: true, answer });
+    }
+
+    if (action === 'ai_plan_day') {
+      const hint = typeof body.hint === 'string' ? body.hint : undefined;
+      const plan = await generateDailySprintPlan(hint);
+      const day = await updateWarRoomDay(date, {
+        block1Title: plan.block1Title,
+        block2Title: plan.block2Title,
+        block3Title: plan.block3Title,
+      });
+      return NextResponse.json({ ok: true, day, rationale: plan.rationale });
+    }
+
+    if (action === 'create_task') {
+      const title = String(body.title ?? '').trim();
+      if (!title) return NextResponse.json({ error: 'Task title is required.' }, { status: 400 });
+      const startTime =
+        typeof body.startTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(body.startTime)
+          ? body.startTime
+          : '22:00';
+      const task = await createTask({
+        title: title.slice(0, 140),
+        details: typeof body.details === 'string' ? body.details : '',
+        taskDate: date,
+        startTime,
+        scheduledAt: new Date(`${date}T${startTime}:00+05:30`).toISOString(),
+        personalityId: 'builder',
+        priority: 1,
+        reminderMinutes: 10,
+        reminderChannel: 'in_app',
+      });
+      return NextResponse.json({ ok: true, task });
+    }
+
+    if (action === 'toggle_task') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Task ID is required.' }, { status: 400 });
+      const existing = await getTask(id);
+      if (!existing) return NextResponse.json({ error: 'Task not found.' }, { status: 404 });
+      const nextStatus = existing.status === 'completed' ? 'planned' : 'completed';
+      const task = await updateTask(id, { status: nextStatus });
+      return NextResponse.json({ ok: true, task });
+    }
+
+    if (action === 'delete_task') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Task ID is required.' }, { status: 400 });
+      await deleteTask(id);
+      return NextResponse.json({ ok: true });
+    }
+
+    if (action === 'update_topic') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Topic ID is required.' }, { status: 400 });
+      const topic = await updateSystemDesignTopic(id, {
+        status: body.status as SystemDesignStatus | undefined,
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+      });
+      return NextResponse.json({ ok: true, topic });
+    }
+
+    if (action === 'drill_topic') {
+      const title = String(body.title ?? '');
+      const stackMapping = String(body.stackMapping ?? '');
+      const tradeoffs = String(body.tradeoffs ?? '');
+      if (!title) return NextResponse.json({ error: 'Topic title required.' }, { status: 400 });
+      const drill = await generateSystemDesignDrill({ title, stackMapping, tradeoffs });
+      return NextResponse.json({ ok: true, drill });
+    }
+
+    if (action === 'create_job') {
+      const job = await createJobApplication({
+        company: String(body.company ?? ''),
+        role: String(body.role ?? ''),
+        source: String(body.source ?? 'LinkedIn'),
+        stack: String(body.stack ?? 'C# / .NET / Python'),
+        compensation: String(body.compensation ?? ''),
+        url: String(body.url ?? ''),
+        status: (body.status as JobApplicationStatus) ?? 'applied',
+        notes: String(body.notes ?? ''),
+      });
+      return NextResponse.json({ ok: true, job });
+    }
+
+    if (action === 'update_job') {
+      const id = String(body.id ?? '');
+      const status = body.status as JobApplicationStatus;
+      if (!id || !status) return NextResponse.json({ error: 'Job ID and status required.' }, { status: 400 });
+      await updateJobApplicationStatus(
+        id,
+        status,
+        typeof body.notes === 'string' ? body.notes : undefined,
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    if (action === 'delete_job') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Job ID required.' }, { status: 400 });
+      await deleteJobApplication(id);
+      return NextResponse.json({ ok: true });
+    }
+
+    if (action === 'stress_test_idea') {
+      const title = String(body.title ?? '').trim();
+      const domain = String(body.domain ?? 'AI-Native Services').trim();
+      const painPoint = String(body.painPoint ?? '').trim();
+      if (!title || !painPoint) {
+        return NextResponse.json({ error: 'Enter an idea title and the workflow pain point.' }, { status: 400 });
+      }
+
+      let evalResult = {
+        outcomeModel: 'Save outcome pricing model manually (add OPENAI_API_KEY for AI stress testing).',
+        moatScore: 5,
+        aiVerdict: 'AI evaluation unavailable (OPENAI_API_KEY not configured).',
+      };
+
+      if (process.env.OPENAI_API_KEY) {
+        evalResult = await stressTestStartupIdea({ title, domain, painPoint });
+      }
+
+      const idea = await createStartupIdea({
+        title,
+        domain,
+        painPoint,
+        outcomeModel: evalResult.outcomeModel,
+        aiVerdict: evalResult.aiVerdict,
+        moatScore: evalResult.moatScore,
+      });
+      return NextResponse.json({ ok: true, idea });
+    }
+
+    if (action === 'delete_idea') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Idea ID required.' }, { status: 400 });
+      await deleteStartupIdea(id);
+      return NextResponse.json({ ok: true });
+    }
+
+    return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
+  } catch (error) {
+    console.error('[api/planner POST]', error);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'War Room request failed.' },
+      { status: 400 },
+    );
+  }
+}

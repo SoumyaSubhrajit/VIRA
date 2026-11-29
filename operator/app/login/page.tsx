@@ -4,8 +4,8 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
   const requested = (await searchParams).next;
   const nextPath = requested?.startsWith('/') && !requested.startsWith('//') ? requested : '/';
   return (
-    <main style={{ alignItems: 'center', background: 'var(--bg-base)', color: 'var(--text-primary)', display: 'flex', justifyContent: 'center', minHeight: '100vh', padding: 24 }}>
-      <section style={{ background: '#FFFFFF', border: '1px solid var(--border-default)', borderRadius: 16, boxShadow: '0 10px 25px -5px rgba(0,0,0,0.05), 0 8px 10px -6px rgba(0,0,0,0.04)', maxWidth: 420, padding: 36, width: '100%' }}>
+    <main style={{ alignItems: 'center', background: 'transparent', color: 'var(--text-primary)', display: 'flex', justifyContent: 'center', minHeight: '100vh', padding: 24 }}>
+      <section className="panel glass-surface" style={{ maxWidth: 420, padding: 36, width: '100%', gap: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px' }}>
           <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'var(--lime)' }} />
           <p style={{ color: 'var(--lime)', fontSize: 11, fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', margin: 0 }}>VIRA // OPERATOR</p>

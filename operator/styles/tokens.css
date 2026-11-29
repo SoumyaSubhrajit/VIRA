@@ -209,3 +209,41 @@
   --border:               rgba(255, 255, 255, 0.14);
   --radius:               var(--glass-radius);
 }
+
+/* ── VIRA Living Mood Visual Overlays (driven by real execution & skips) ─────── */
+[data-vira-mood="worried_care"] {
+  --lime:                 #D97706;
+  --lime-dim:             rgba(217, 119, 6, 0.12);
+  --lime-glow:            rgba(217, 119, 6, 0.22);
+  --accent:               rgba(254, 243, 199, 0.72);
+  --accent-foreground:    #B45309;
+  --vira-mood-accent:     #D97706;
+}
+
+[data-vira-mood="pleading_comeback"] {
+  --lime:                 #EA580C;
+  --lime-dim:             rgba(234, 88, 12, 0.13);
+  --lime-glow:            rgba(234, 88, 12, 0.24);
+  --accent:               rgba(255, 237, 213, 0.78);
+  --accent-foreground:    #C2410C;
+  --vira-mood-accent:     #EA580C;
+}
+
+[data-vira-mood="fierce_push"] {
+  --lime:                 #E11D48;
+  --lime-dim:             rgba(225, 29, 72, 0.13);
+  --lime-glow:            rgba(225, 29, 72, 0.28);
+  --accent:               rgba(255, 228, 230, 0.8);
+  --accent-foreground:    #BE123C;
+  --border-hover:         rgba(225, 29, 72, 0.45);
+  --vira-mood-accent:     #E11D48;
+}
+
+[data-vira-mood="thriving_reward"] {
+  --lime:                 #059669;
+  --lime-dim:             rgba(5, 150, 105, 0.14);
+  --lime-glow:            rgba(16, 185, 129, 0.28);
+  --accent:               rgba(236, 253, 245, 0.82);
+  --accent-foreground:    #047857;
+  --vira-mood-accent:     #059669;
+}

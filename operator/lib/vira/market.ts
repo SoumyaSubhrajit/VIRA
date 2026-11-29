@@ -1,0 +1,262 @@
+import { callOpenAIJson } from '@/lib/ai/openai';
+import { istTodayKey } from '@/lib/planner/db';
+import { getViraProfile, listMarketIntel, replaceMarketIntelForDate } from './memory';
+import type { MarketIntelItem, MarketIntelKind } from './types';
+
+interface RawMarketSignal {
+  hintKind: MarketIntelKind;
+  title: string;
+  companyOrSource: string;
+  url: string;
+  snippet: string;
+}
+
+const GREENHOUSE_WATCHLIST = [
+  { slug: 'gitlab', company: 'GitLab' },
+  { slug: 'vercel', company: 'Vercel' },
+  { slug: 'cloudflare', company: 'Cloudflare' },
+  { slug: 'stripe', company: 'Stripe' },
+  { slug: 'databricks', company: 'Databricks' },
+  { slug: 'posthog', company: 'PostHog' },
+];
+
+const ROLE_MATCH_RE = /\b(\.net|c#|python|backend|systems?|platform|automation|ai|agent|distributed|staff|senior|engineer)\b/i;
+
+async function fetchRemotiveJobs(): Promise<RawMarketSignal[]> {
+  try {
+    const res = await fetch('https://remotive.com/api/remote-jobs?category=software-dev&limit=24', {
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      jobs?: Array<{
+        title: string;
+        company_name: string;
+        url: string;
+        candidate_required_location?: string;
+        salary?: string;
+        tags?: string[];
+      }>;
+    };
+    return (data.jobs ?? [])
+      .filter((j) => ROLE_MATCH_RE.test(`${j.title} ${(j.tags ?? []).join(' ')}`))
+      .slice(0, 8)
+      .map((j) => ({
+        hintKind: 'hiring' as const,
+        title: `${j.company_name}: ${j.title}`,
+        companyOrSource: j.company_name,
+        url: j.url,
+        snippet: `Location: ${j.candidate_required_location || 'Remote'}${j.salary ? ` | Salary: ${j.salary}` : ''} | Tags: ${(j.tags ?? []).slice(0, 4).join(', ')}`,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchGreenhouseHiring(): Promise<RawMarketSignal[]> {
+  const results: RawMarketSignal[] = [];
+  await Promise.all(
+    GREENHOUSE_WATCHLIST.map(async ({ slug, company }) => {
+      try {
+        const res = await fetch(`https://boards-api.greenhouse.io/v1/boards/${slug}/jobs`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          jobs?: Array<{
+            title: string;
+            absolute_url: string;
+            location?: { name?: string };
+          }>;
+        };
+        const matches = (json.jobs ?? [])
+          .filter((j) =>
+            ROLE_MATCH_RE.test(j.title) &&
+            /remote|india|apac|anywhere|distributed|backend|systems|python|ai/i.test(
+              `${j.title} ${j.location?.name ?? ''}`,
+            ),
+          )
+          .slice(0, 2);
+        for (const m of matches) {
+          results.push({
+            hintKind: 'hiring',
+            title: `${company}: ${m.title}`,
+            companyOrSource: company,
+            url: m.absolute_url,
+            snippet: `Direct ATS opening (${m.location?.name || 'Check location'}).`,
+          });
+        }
+      } catch {
+        // ignore partial company error
+      }
+    }),
+  );
+  return results;
+}
+
+async function fetchHnMarketAndStartups(): Promise<RawMarketSignal[]> {
+  try {
+    const [topRes, showRes] = await Promise.all([
+      fetch('https://hacker-news.firebaseio.com/v0/topstories.json', { signal: AbortSignal.timeout(6000) }),
+      fetch('https://hacker-news.firebaseio.com/v0/showstories.json', { signal: AbortSignal.timeout(6000) }),
+    ]);
+    const topIds = topRes.ok ? ((await topRes.json()) as number[]).slice(0, 12) : [];
+    const showIds = showRes.ok ? ((await showRes.json()) as number[]).slice(0, 8) : [];
+    const allIds = [...new Set([...topIds, ...showIds])];
+
+    const stories = await Promise.all(
+      allIds.map(async (id) => {
+        try {
+          const r = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, {
+            signal: AbortSignal.timeout(4000),
+          });
+          if (!r.ok) return null;
+          return (await r.json()) as { id: number; title?: string; url?: string; score?: number };
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    return stories
+      .filter((s): s is { id: number; title: string; url?: string; score?: number } => Boolean(s?.title))
+      .map((s) => {
+        const lower = s.title.toLowerCase();
+        const hintKind: MarketIntelKind =
+          /ipo|public|acqui|valuation|funding|billion|series|layoff|hiring/i.test(lower)
+            ? 'public_market'
+            : lower.startsWith('show hn') || /yc|launch|agent|workflow|startup/i.test(lower)
+              ? 'startup_idea'
+              : 'blind_spot';
+        return {
+          hintKind,
+          title: s.title,
+          companyOrSource: 'Hacker News',
+          url: s.url || `https://news.ycombinator.com/item?id=${s.id}`,
+          snippet: `HN score ${s.score ?? 0}`,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+export async function refreshMarketIntel(force = false): Promise<MarketIntelItem[]> {
+  const today = istTodayKey();
+  if (!force) {
+    const existing = await listMarketIntel(20);
+    const todayItems = existing.filter((i) => i.fetchedDate === today);
+    if (todayItems.length > 0) return todayItems;
+  }
+
+  const [profile, remotive, greenhouse, hn] = await Promise.all([
+    getViraProfile(),
+    fetchRemotiveJobs(),
+    fetchGreenhouseHiring(),
+    fetchHnMarketAndStartups(),
+  ]);
+
+  const rawSignals = [...greenhouse, ...remotive, ...hn].slice(0, 32);
+  if (rawSignals.length === 0) {
+    return listMarketIntel(20);
+  }
+
+  if (!process.env.OPENAI_API_KEY) {
+    const fallback = rawSignals.slice(0, 10).map((s) => ({
+      kind: s.hintKind,
+      title: s.title,
+      companyOrSource: s.companyOrSource,
+      url: s.url,
+      summary: s.snippet,
+      whyItMattersForYou: `Matches your ${profile.targetRoles} trajectory.`,
+    }));
+    await replaceMarketIntelForDate(today, fallback);
+    return listMarketIntel(20);
+  }
+
+  try {
+    const curated = await callOpenAIJson<{
+      items?: Array<{
+        index: number;
+        kind: MarketIntelKind;
+        summary: string;
+        whyItMattersForYou: string;
+      }>;
+    }>({
+      tier: 'smart',
+      temperature: 0.2,
+      timeoutMs: 30_000,
+      system: `You are VIRA's autonomous background Market & Career Intelligence engine.
+Analyze the raw live signals (direct hiring boards, remote tech openings, Hacker News, launches) and pick the 8–10 highest-leverage signals for this user:
+- Target Roles: ${profile.targetRoles}
+- Stack & Resume Snippet: ${profile.resumeText ? profile.resumeText.slice(0, 1200) : 'C# / .NET, Python automation, System Design, AI workflows'}
+- Ambition: Fast high-pay job switch + long-term Silicon Valley post-SaaS software company.
+
+Classify each selected signal into ONE of:
+- "hiring": Specific company hiring relevant backend/systems/AI/remote talent right now
+- "public_market": IPOs, acquisitions, valuations, major tech company shifts
+- "startup_idea": High-signal startup launches, YC-style post-SaaS/agent/system-level products
+- "blind_spot": Crucial engineering/market shifts the user likely hasn't noticed yet
+
+Return STRICT JSON:
+{
+  "items": [
+    {
+      "index": 0,
+      "kind": "hiring" | "public_market" | "startup_idea" | "blind_spot",
+      "summary": "1 crisp factual sentence",
+      "whyItMattersForYou": "1 sharp sentence connecting this directly to their resume, interview prep, or startup goal"
+    }
+  ]
+}`,
+      user: JSON.stringify(
+        rawSignals.map((s, index) => ({
+          index,
+          hintKind: s.hintKind,
+          title: s.title,
+          source: s.companyOrSource,
+          snippet: s.snippet,
+        })),
+      ),
+    });
+
+    const mapped = (curated.items ?? [])
+      .map((entry) => {
+        const src = rawSignals[entry.index];
+        if (!src) return null;
+        const kind: MarketIntelKind =
+          entry.kind === 'hiring' ||
+          entry.kind === 'public_market' ||
+          entry.kind === 'startup_idea' ||
+          entry.kind === 'blind_spot'
+            ? entry.kind
+            : src.hintKind;
+        return {
+          kind,
+          title: src.title,
+          companyOrSource: src.companyOrSource,
+          url: src.url,
+          summary: String(entry.summary || src.snippet).trim(),
+          whyItMattersForYou: String(entry.whyItMattersForYou || '').trim(),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (mapped.length > 0) {
+      await replaceMarketIntelForDate(today, mapped);
+    }
+  } catch (err) {
+    console.warn('[vira/market] AI curation fallback:', err);
+    const fallback = rawSignals.slice(0, 8).map((s) => ({
+      kind: s.hintKind,
+      title: s.title,
+      companyOrSource: s.companyOrSource,
+      url: s.url,
+      summary: s.snippet,
+      whyItMattersForYou: 'Flagged by VIRA background market scan.',
+    }));
+    await replaceMarketIntelForDate(today, fallback);
+  }
+
+  return listMarketIntel(20);
+}

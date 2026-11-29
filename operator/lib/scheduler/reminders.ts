@@ -1,6 +1,6 @@
-import { Resend } from 'resend';
-import { sendWithConnectedGmail } from '@/lib/google/gmail';
-import { getGymReminderSettings } from '@/lib/gym/reminderStore';
+import { sendViraMail } from '@/lib/mail/deliver';
+import { adaptSubjectToMood } from '@/lib/mail/template';
+import { getViraMoodReport } from '@/lib/vira/mood';
 import {
   getDayPlan,
   getPendingReminderTasks,
@@ -134,34 +134,11 @@ export interface ReminderDispatchResult {
   reason?: string;
 }
 
-async function deliverEmail(input: {
-  to: string;
-  subject: string;
-  html: string;
-  text: string;
-  resend: Resend | null;
-  from: string;
-}): Promise<{ sent: boolean; error?: string }> {
-  const gmail = await sendWithConnectedGmail(input);
-  if (gmail.sent) return { sent: true };
-
-  if (!input.resend) {
-    return { sent: false, error: gmail.error ?? 'Neither connected Gmail nor RESEND_API_KEY is available.' };
-  }
-  const response = await input.resend.emails.send({
-    from: input.from,
-    to: [input.to],
-    subject: input.subject,
-    html: input.html,
-    text: input.text,
-  });
-  return response.error ? { sent: false, error: response.error.message } : { sent: true };
-}
-
 export async function dispatchDueReminders(now = new Date()): Promise<ReminderDispatchResult> {
   const settings = await getSchedulerSettings();
   let recipientEmail = settings.reminderEmail?.trim();
   if (!recipientEmail) {
+    const { getGymReminderSettings } = await import('@/lib/gym/reminderStore');
     const gymSettings = await getGymReminderSettings().catch(() => null);
     recipientEmail = gymSettings?.recipientEmail?.trim() || '';
   }
@@ -169,10 +146,10 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
     return { sent: 0, failed: 0, skipped: 1, reason: 'Email reminders are disabled or no reminder email is configured.' };
   }
 
-  const apiKey = process.env.RESEND_API_KEY;
-  const resend = apiKey ? new Resend(apiKey) : null;
-  const from = process.env.REMINDER_FROM_EMAIL || 'VIRA Scheduler <onboarding@resend.dev>';
-  const tasks = await getPendingReminderTasks(now);
+  const [tasks, mood] = await Promise.all([
+    getPendingReminderTasks(now),
+    getViraMoodReport({ generateRewards: true, now }).catch(() => null),
+  ]);
   let sent = 0;
   let failed = 0;
   let taskRemindersSent = 0;
@@ -181,27 +158,26 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
   for (const task of tasks) {
     const personality = PERSONALITY_BY_ID[task.personalityId];
     const timeLabel = taskTimeLabel(task, settings.timezone);
-    const subject = `MISSION BRIEF // ${formatTime12(task.startTime)} // ${task.title.toUpperCase()}`;
-    const directive = `${personality.identityStatement}\n\nYou put this objective on the schedule. Execute it. Do not renegotiate with avoidance.`;
-    const html = renderMissionEmail({
-        kind: 'task',
-        eyebrow: `${personality.shortName} assignment`,
-        headline: 'Your objective is live.',
-        objective: task.title,
-        timeLabel,
-        modeLabel: personality.shortName,
-        priorityLabel: `P${task.priority}`,
-        directive,
-        details: task.details || undefined,
-        scheduleLabel: `Task reminder · ${task.reminderMinutes} minute${task.reminderMinutes === 1 ? '' : 's'} before start · ${settings.timezone}`,
-      });
-    const response = await deliverEmail({
+    const subject = adaptSubjectToMood(`VIRA · ${formatTime12(task.startTime)} — ${task.title}`, mood);
+    const directive = `${personality.identityStatement} You set this aside deliberately — protect the window and settle into a clean start.`;
+    const rendered = await renderMissionEmail({
+      kind: 'task',
+      eyebrow: `${personality.shortName}`,
+      headline: `Up at ${formatTime12(task.startTime)}: ${task.title}`,
+      objective: task.title,
+      timeLabel,
+      modeLabel: personality.shortName,
+      priorityLabel: `P${task.priority}`,
+      directive,
+      details: task.details || undefined,
+      mood,
+      scheduleLabel: `${task.reminderMinutes}m notice · ${settings.timezone}`,
+    });
+    const response = await sendViraMail({
       to: recipientEmail,
       subject,
-      html,
-      text: `VIRA MISSION BRIEF\n\nOBJECTIVE: ${task.title}\nTIME: ${timeLabel}\nMODE: ${personality.shortName} · P${task.priority}\n\n${directive}\n\n${task.details}`,
-      resend,
-      from,
+      html: rendered.html,
+      text: rendered.text,
     });
 
     if (!response.sent) {
@@ -230,46 +206,51 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
       const focusTask = taskForCheckIn(planTasks, now);
       const personality = focusTask ? PERSONALITY_BY_ID[focusTask.personalityId] : null;
       const objective = allCompleted
-        ? 'Locked plan complete. Every objective is closed.'
-        : focusTask?.title ?? 'Resolve the remaining locked objectives.';
+        ? 'Every locked priority for today is checked off.'
+        : focusTask?.title ?? 'Close out one remaining locked priority.';
       const isCurrent = focusTask ? new Date(focusTask.scheduledAt).getTime() <= now.getTime() : false;
-      const subject = `[${progress.percent}%] VIRA HOURLY STATUS // ${progress.completed}/${progress.total} COMPLETE // ${formatTime12(checkInSlot.slotTime)}`;
+      const subject = adaptSubjectToMood(
+        allCompleted
+          ? `VIRA · Day Complete (${progress.completed}/${progress.total})`
+          : `VIRA · ${formatTime12(checkInSlot.slotTime)} Check-In (${progress.percent}% complete)`,
+        mood,
+      );
       const directive = allCompleted
-        ? 'Execution complete. The locked plan is at 100%. Record what worked, then recover deliberately.'
+        ? 'Nicely done — every locked priority is complete. Step away from the screen, recharge guilt-free, and enjoy the evening.'
         : focusTask && personality
-          ? `${isCurrent ? 'Current' : 'Next'} commitment identified. ${personality.identityStatement}\n\nComplete the stated result. Do not confuse activity with completion.`
-          : 'The plan remains locked and incomplete. Choose the earliest unfinished objective and close it now.';
-      const html = renderMissionEmail({
+          ? `Checking in quietly: ${isCurrent ? 'your active window' : 'your next priority'} is below. ${personality.identityStatement}`
+          : 'Just a gentle nudge on the remaining open block — knock out one clear piece before deciding what comes next.';
+      const rendered = await renderMissionEmail({
         kind: 'check-in',
-        eyebrow: 'Hourly locked-plan review',
-        headline: allCompleted ? 'Plan complete. Standard met.' : 'One hour passed. Report results.',
+        eyebrow: 'Hourly Pulse',
+        headline: allCompleted ? 'Clean sweep. Today is wrapped.' : 'Quick check-in on the hour.',
         objective,
         timeLabel: focusTask
           ? taskTimeLabel(focusTask, settings.timezone)
           : `${formatTime12(checkInSlot.slotTime)} checkpoint`,
         modeLabel: personality?.shortName ?? 'Builder',
-        priorityLabel: focusTask ? `P${focusTask.priority}` : 'DIRECTIVE',
+        priorityLabel: focusTask ? `P${focusTask.priority}` : 'Focus',
         directive,
         details: focusTask?.details || undefined,
         progress,
-        questions: [
-          'What did you actually finish in the last hour?',
-          'What exact result will be completed in the next hour?',
-          'Is your current action serving that result—or avoiding it?',
-        ],
-        scheduleLabel: `Locked plan ${checkInSlot.planDate} · every ${settings.checkInIntervalHours} hour${settings.checkInIntervalHours === 1 ? '' : 's'} · ${formatTime12(settings.checkInStartTime)}–${formatTime12(settings.checkInEndTime)}${settings.checkInEndTime < settings.checkInStartTime ? ' next day' : ''} · ${settings.timezone}`,
+        mood,
+        questions: allCompleted
+          ? undefined
+          : [
+              'What actually moved forward in the last 60 minutes?',
+              'What is the single clean deliverable for the next hour?',
+              'Are you working on the main thing, or tidying the edges?',
+            ],
+        butlerNote: allCompleted
+          ? 'Rest is part of sustaining pace. Close the laptop gracefully tonight.'
+          : 'Small honest progress compounds faster than ambitious plans sitting untouched.',
+        scheduleLabel: `Locked plan ${checkInSlot.planDate} · every ${settings.checkInIntervalHours}h · ${settings.timezone}`,
       });
-      const timeline = progress.items.map((item) => {
-        const mark = item.status === 'completed' ? '[DONE]' : item.status === 'skipped' ? '[SKIPPED]' : '[OPEN]';
-        return `${mark} ${item.timeLabel} · ${item.modeLabel} · ${item.title}`;
-      }).join('\n');
-      const response = await deliverEmail({
+      const response = await sendViraMail({
         to: recipientEmail,
         subject,
-        html,
-        text: `VIRA HOURLY LOCKED-PLAN STATUS\n\nPROGRESS: ${progress.percent}% · ${progress.completed}/${progress.total} COMPLETE\n\n${timeline}\n\nCURRENT OBJECTIVE: ${objective}\nCHECKPOINT: ${formatTime12(checkInSlot.slotTime)}\nMODE: ${personality?.shortName ?? 'Builder'}\n\n${directive}\n\n1. What did you finish in the last hour?\n2. What exact result is next?\n3. Are you executing or avoiding?`,
-        resend,
-        from,
+        html: rendered.html,
+        text: rendered.text,
       });
 
       if (!response.sent) {

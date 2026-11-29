@@ -1,0 +1,85 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { analyzeUploadedBondDocuments, extractPdfText, type InputUploadFile } from '@/lib/family/ai';
+import { attachDocumentsToPolicy } from '@/lib/family/db';
+import { isSupportedFamilyDocMime, storeFamilyFile } from '@/lib/family/storage';
+import type { FamilyDocument, FamilyHolder } from '@/lib/family/types';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per file
+
+export async function POST(request: NextRequest) {
+  try {
+    const form = await request.formData();
+    const rawFiles = form.getAll('files').filter((f): f is File => f instanceof File && f.size > 0);
+    if (rawFiles.length === 0) {
+      return NextResponse.json({ error: 'Select at least one PDF, JPG, PNG, or WebP file.' }, { status: 400 });
+    }
+    if (rawFiles.length > 6) {
+      return NextResponse.json({ error: 'Upload up to 6 files per batch.' }, { status: 400 });
+    }
+
+    const hintHolderRaw = String(form.get('hintHolder') ?? '').trim();
+    const hintHolder: FamilyHolder | undefined =
+      hintHolderRaw === 'Mom' || hintHolderRaw === 'Dad' || hintHolderRaw === 'Joint'
+        ? hintHolderRaw
+        : undefined;
+    const userNote = String(form.get('userNote') ?? '').trim();
+    const attachToPolicyId = String(form.get('attachToPolicyId') ?? '').trim();
+
+    const parsedFiles: InputUploadFile[] = [];
+    const uploadedDocs: FamilyDocument[] = [];
+
+    for (const file of rawFiles) {
+      if (file.size > MAX_FILE_BYTES) {
+        return NextResponse.json(
+          { error: `${file.name} exceeds the 15 MB limit.` },
+          { status: 400 },
+        );
+      }
+      const safeMime = isSupportedFamilyDocMime(file.type, file.name);
+      if (!safeMime) {
+        return NextResponse.json(
+          { error: `${file.name}: only PDF, JPG, PNG, and WebP files are supported.` },
+          { status: 400 },
+        );
+      }
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const extractedText =
+        safeMime === 'application/pdf' ? await extractPdfText(bytes).catch(() => '') : '';
+
+      const stored = await storeFamilyFile({
+        file,
+        bytes,
+        policyId: attachToPolicyId || null,
+        extractedText,
+      });
+      uploadedDocs.push(stored);
+      parsedFiles.push({ name: file.name, mimeType: safeMime, bytes });
+    }
+
+    if (attachToPolicyId) {
+      await attachDocumentsToPolicy(
+        attachToPolicyId,
+        uploadedDocs.map((d) => d.id),
+      );
+      return NextResponse.json({ ok: true, attachedDocuments: uploadedDocs });
+    }
+
+    const draft = await analyzeUploadedBondDocuments({
+      files: parsedFiles,
+      uploadedDocuments: uploadedDocs,
+      hintHolder,
+      userNote: userNote || undefined,
+    });
+
+    return NextResponse.json({ ok: true, draft });
+  } catch (error) {
+    console.error('[api/family/ingest POST]', error);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Document ingestion failed.' },
+      { status: 500 },
+    );
+  }
+}
