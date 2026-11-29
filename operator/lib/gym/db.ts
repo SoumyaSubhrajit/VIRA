@@ -135,6 +135,19 @@ async function ensureGymColumn(
 }
 
 async function initialize(database: AsyncDatabase) {
+  if (process.env.TURSO_DATABASE_URL) {
+    try {
+      await Promise.all([
+        database.prepare('SELECT 1 FROM gym_profiles WHERE user_id=? LIMIT 1').get(USER_ID),
+        database.prepare('SELECT training_start_time,session_minutes FROM gym_schedule_overrides LIMIT 1').get(),
+        database.prepare('SELECT 1 FROM gym_workout_templates WHERE user_id=? LIMIT 1').get(USER_ID),
+      ]);
+      return;
+    } catch {
+      // Schema or columns missing — fall through to full initialization
+    }
+  }
+
   await database.exec(`
     CREATE TABLE IF NOT EXISTS gym_profiles (
       user_id TEXT PRIMARY KEY,
@@ -402,8 +415,10 @@ function mapProfile(row: Record<string, unknown>): GymProfile {
 }
 
 async function templates(database: AsyncDatabase): Promise<GymWorkoutTemplate[]> {
-  const rows = await database.prepare('SELECT * FROM gym_workout_templates WHERE user_id=? AND active=1 ORDER BY weekday').all<Record<string, unknown>>(USER_ID);
-  const exerciseRows = await database.prepare('SELECT * FROM gym_template_exercises ORDER BY template_id,exercise_order').all<Record<string, unknown>>();
+  const [rows, exerciseRows] = await Promise.all([
+    database.prepare('SELECT * FROM gym_workout_templates WHERE user_id=? AND active=1 ORDER BY weekday').all<Record<string, unknown>>(USER_ID),
+    database.prepare('SELECT * FROM gym_template_exercises ORDER BY template_id,exercise_order').all<Record<string, unknown>>(),
+  ]);
   return rows.map((row) => ({
     id: String(row.id), weekday: Number(row.weekday), name: String(row.name), shortName: String(row.short_name),
     focus: String(row.focus), accent: String(row.accent),
@@ -475,9 +490,10 @@ async function buildWeekSchedule(
   monday: string,
   selectedDate: string,
   sessions: Array<{ session_date: string; status: GymSession['status']; template_id: string | null }>,
+  prefetchedOverrides?: Array<{ schedule_date: string; template_id: string }>,
 ): Promise<GymWeekDay[]> {
   const sessionByDate = new Map(sessions.map((row) => [row.session_date, row]));
-  const overrideRows = await database.prepare('SELECT schedule_date,template_id FROM gym_schedule_overrides WHERE user_id=? AND schedule_date BETWEEN ? AND ?')
+  const overrideRows = prefetchedOverrides ?? await database.prepare('SELECT schedule_date,template_id FROM gym_schedule_overrides WHERE user_id=? AND schedule_date BETWEEN ? AND ?')
     .all<{ schedule_date: string; template_id: string }>(USER_ID, monday, dateForOffset(monday, 6));
   const overrides = new Map(overrideRows.map((row) => [row.schedule_date, row.template_id]));
   const oneOffTemplateIds = [...new Set(overrideRows.map((row) => row.template_id).filter((id) => !plan.some((item) => item.id === id)))];
@@ -577,80 +593,203 @@ async function activityHistory(
   });
 }
 
+async function batchExerciseHints(
+  database: AsyncDatabase,
+  date: string,
+  exercises: GymTemplateExercise[],
+): Promise<Record<string, { lastDate: string; lastSets: string; hint: string }>> {
+  const result: Record<string, { lastDate: string; lastSets: string; hint: string }> = {};
+  if (exercises.length === 0) return result;
+
+  const uniqueLowerNames = [...new Set(exercises.map((ex) => ex.name.toLowerCase()))];
+  const placeholders = uniqueLowerNames.map(() => '?').join(',');
+
+  const setRows = await database
+    .prepare(`
+      WITH latest AS (
+        SELECT lower(s.exercise_name) AS ex_key, MAX(g.session_date) AS max_date
+        FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id
+        WHERE g.user_id=? AND g.session_date<? AND s.warmup=0 AND lower(s.exercise_name) IN (${placeholders})
+        GROUP BY lower(s.exercise_name)
+      )
+      SELECT l.ex_key AS ex_key, l.max_date AS session_date, s.weight_kg AS weightKg, s.reps AS reps
+      FROM latest l
+      JOIN gym_sessions g ON g.user_id=? AND g.session_date=l.max_date
+      JOIN gym_set_logs s ON s.session_id=g.id AND lower(s.exercise_name)=l.ex_key AND s.warmup=0
+      ORDER BY s.set_number
+    `)
+    .all<{ ex_key: string; session_date: string; weightKg: number; reps: number }>(
+      USER_ID,
+      date,
+      ...uniqueLowerNames,
+      USER_ID,
+    );
+
+  const latestByEx = new Map<string, string>();
+  const setsByEx = new Map<string, Array<{ weightKg: number; reps: number }>>();
+  for (const row of setRows) {
+    latestByEx.set(row.ex_key, row.session_date);
+    const list = setsByEx.get(row.ex_key) ?? [];
+    list.push({ weightKg: Number(row.weightKg), reps: Number(row.reps) });
+    setsByEx.set(row.ex_key, list);
+  }
+
+  for (const ex of exercises) {
+    const key = ex.name.toLowerCase();
+    const lastDate = latestByEx.get(key);
+    const prevSets = setsByEx.get(key);
+    if (!lastDate || !prevSets?.length) continue;
+    const lastSets = prevSets.map((s) => `${s.weightKg}kg×${s.reps}`).join(', ');
+    const topWeight = Math.max(...prevSets.map((s) => s.weightKg));
+    const hitMaxAll = prevSets.length >= ex.targetSets && prevSets.every((s) => s.reps >= ex.maxReps);
+    const hint = hitMaxAll
+      ? `All ${ex.targetSets} sets hit ${ex.maxReps}+ reps → try ${topWeight + 2.5}kg today`
+      : `Match ${topWeight}kg and push for +1 rep per set`;
+    result[ex.id] = { lastDate, lastSets, hint };
+  }
+  return result;
+}
+
 export async function getGymOsSnapshot(date: string): Promise<GymOsSnapshot> {
   const database = await db();
-  const defaultProfile = mapProfile(await database.prepare('SELECT * FROM gym_profiles WHERE user_id=?').get<Record<string, unknown>>(USER_ID) as Record<string, unknown>);
-  const timingOverride = await database.prepare('SELECT training_start_time,session_minutes FROM gym_schedule_overrides WHERE user_id=? AND schedule_date=?')
-    .get<{ training_start_time: string | null; session_minutes: number | null }>(USER_ID, date);
+  const monday = mondayFor(date);
+  const weekEnd = dateForOffset(monday, 6);
+
+  const [
+    defaultProfileRow,
+    timingOverride,
+    plan,
+    sessionRows,
+    overrideRows,
+    checkInRow,
+    measurementRows,
+    weightRows,
+    totalVolume,
+    completedDateRows,
+    migration,
+    photoCount,
+    todaySession,
+    personalRecords,
+    rawActivityRows,
+    remindersInitial,
+  ] = await Promise.all([
+    database.prepare('SELECT * FROM gym_profiles WHERE user_id=?').get<Record<string, unknown>>(USER_ID),
+    database.prepare('SELECT training_start_time,session_minutes FROM gym_schedule_overrides WHERE user_id=? AND schedule_date=?')
+      .get<{ training_start_time: string | null; session_minutes: number | null }>(USER_ID, date),
+    templates(database),
+    database.prepare('SELECT session_date,status,template_id FROM gym_sessions WHERE user_id=? AND session_date BETWEEN ? AND ?')
+      .all<{ session_date: string; status: GymSession['status']; template_id: string | null }>(USER_ID, monday, weekEnd),
+    database.prepare('SELECT schedule_date,template_id FROM gym_schedule_overrides WHERE user_id=? AND schedule_date BETWEEN ? AND ?')
+      .all<{ schedule_date: string; template_id: string }>(USER_ID, monday, weekEnd),
+    database.prepare('SELECT * FROM gym_daily_checkins WHERE user_id=? AND checkin_date=?').get<Record<string, unknown>>(USER_ID, date),
+    database.prepare('SELECT * FROM gym_measurements WHERE user_id=? ORDER BY measurement_date DESC LIMIT 12').all<Record<string, unknown>>(USER_ID),
+    database.prepare('SELECT checkin_date AS date,weight_kg AS value FROM gym_daily_checkins WHERE user_id=? AND weight_kg IS NOT NULL ORDER BY checkin_date DESC LIMIT 28')
+      .all<{ date: string; value: number }>(USER_ID),
+    database.prepare(`SELECT COALESCE(SUM(s.weight_kg*s.reps),0) AS total FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id WHERE g.user_id=? AND g.session_date BETWEEN ? AND ? AND s.warmup=0`)
+      .get<{ total: number }>(USER_ID, monday, weekEnd),
+    database.prepare("SELECT session_date FROM gym_sessions WHERE user_id=? AND status='completed' ORDER BY session_date DESC")
+      .all<{ session_date: string }>(USER_ID),
+    database.prepare('SELECT imported_rows,imported_at FROM gym_migrations WHERE migration_key=?')
+      .get<{ imported_rows: number; imported_at: string }>(LEGACY_MIGRATION),
+    database.prepare('SELECT COUNT(*) AS count FROM gym_progress_photos WHERE user_id=?').get<{ count: number }>(USER_ID),
+    sessionForDate(database, date),
+    records(database),
+    database.prepare(`
+      SELECT
+        g.session_date,
+        g.status,
+        COALESCE(
+          g.duration_minutes,
+          CASE WHEN g.started_at IS NOT NULL AND g.completed_at IS NOT NULL
+            THEN ROUND((julianday(g.completed_at) - julianday(g.started_at)) * 1440)
+            WHEN g.status='in_progress' AND g.started_at IS NOT NULL
+            THEN MIN(360, MAX(0, ROUND((julianday('now') - julianday(g.started_at)) * 1440)))
+            ELSE 0 END
+        ) AS duration_minutes,
+        COUNT(CASE WHEN s.warmup=0 THEN 1 END) AS working_sets,
+        COALESCE(SUM(CASE WHEN s.warmup=0 THEN s.reps ELSE 0 END),0) AS total_reps,
+        COALESCE(SUM(CASE WHEN s.warmup=0 THEN s.weight_kg*s.reps ELSE 0 END),0) AS volume_kg,
+        COALESCE((SELECT SUM(e.target_sets) FROM gym_template_exercises e WHERE e.template_id=g.template_id),0) AS target_sets
+      FROM gym_sessions g
+      LEFT JOIN gym_set_logs s ON s.session_id=g.id
+      WHERE g.user_id=? AND g.session_date BETWEEN ? AND ?
+      GROUP BY g.id
+      ORDER BY g.session_date
+    `).all<Record<string, unknown>>(USER_ID, dateForOffset(date, -370), date),
+    getGymReminderStatus(date, {
+      trainingStartTime: '08:00',
+      sessionMinutes: 90,
+      userId: USER_ID, name: '', age: 25, sex: 'Male', heightCm: 181,
+      currentWeightKg: 79, targetWeightKg: 75, currentBodyFatPct: 19, targetBodyFatPct: 12.5,
+      targetDate: '', calorieTarget: 2180, proteinTargetG: 165, carbsTargetG: 195, fatTargetG: 50,
+      waterTargetL: 3.5, stepsTarget: 8000, timezone: 'Asia/Kolkata',
+    }),
+  ]);
+
+  const defaultProfile = mapProfile(defaultProfileRow as Record<string, unknown>);
   const profile: GymProfile = {
     ...defaultProfile,
     trainingStartTime: timingOverride?.training_start_time ?? defaultProfile.trainingStartTime,
     sessionMinutes: timingOverride?.session_minutes ?? defaultProfile.sessionMinutes,
   };
-  const plan = await templates(database);
-  const monday = mondayFor(date);
-  const sessionRows = await database.prepare('SELECT session_date,status,template_id FROM gym_sessions WHERE user_id=? AND session_date BETWEEN ? AND ?').all<{ session_date: string; status: GymSession['status']; template_id: string | null }>(USER_ID, monday, dateForOffset(monday, 6));
-  const week = await buildWeekSchedule(database, plan, monday, date, sessionRows);
+
+  const week = await buildWeekSchedule(database, plan, monday, date, sessionRows, overrideRows);
   const todayTemplate = week.find((item) => item.date === date)?.template ?? plan.find((item) => item.weekday === 0)!;
-  const checkInRow = await database.prepare('SELECT * FROM gym_daily_checkins WHERE user_id=? AND checkin_date=?').get<Record<string, unknown>>(USER_ID, date);
-  const measurementRows = await database.prepare('SELECT * FROM gym_measurements WHERE user_id=? ORDER BY measurement_date DESC LIMIT 12').all<Record<string, unknown>>(USER_ID);
-  const weightRows = await database.prepare('SELECT checkin_date AS date,weight_kg AS value FROM gym_daily_checkins WHERE user_id=? AND weight_kg IS NOT NULL ORDER BY checkin_date DESC LIMIT 28').all<{ date: string; value: number }>(USER_ID);
   const lastSeven = weightRows.slice(0, 7);
-  const totalVolume = await database.prepare(`SELECT COALESCE(SUM(s.weight_kg*s.reps),0) AS total FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id WHERE g.user_id=? AND g.session_date BETWEEN ? AND ? AND s.warmup=0`).get<{ total: number }>(USER_ID, monday, dateForOffset(monday, 6)) as { total: number };
   const completedThisWeek = sessionRows.filter((item) => item.status === 'completed').length;
   let streak = 0;
-  const completedDates = new Set((await database.prepare("SELECT session_date FROM gym_sessions WHERE user_id=? AND status='completed' ORDER BY session_date DESC").all<{session_date:string}>(USER_ID)).map((item) => item.session_date));
+  const completedDates = new Set(completedDateRows.map((item) => item.session_date));
   for (let cursor = date, i = 0; i < 180; i += 1, cursor = dateForOffset(cursor, -1)) {
     const day = new Date(`${cursor}T12:00:00Z`).getUTCDay();
     if (day === 0) continue;
     if (completedDates.has(cursor)) streak += 1;
     else break;
   }
-  const migration = await database.prepare('SELECT imported_rows,imported_at FROM gym_migrations WHERE migration_key=?').get<{ imported_rows: number; imported_at: string }>(LEGACY_MIGRATION);
-  const photoCount = await database.prepare('SELECT COUNT(*) AS count FROM gym_progress_photos WHERE user_id=?').get<{ count: number }>(USER_ID) as { count: number };
-  const todaySession = await sessionForDate(database, date);
-  const exerciseHints: Record<string, { lastDate: string; lastSets: string; hint: string }> = {};
-  for (const ex of todayTemplate.exercises) {
-    const latestDateRow = await database
-      .prepare(`
-        SELECT MAX(g.session_date) AS session_date
-        FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id
-        WHERE g.user_id=? AND g.session_date<? AND lower(s.exercise_name)=lower(?) AND s.warmup=0
-      `)
-      .get<{ session_date: string | null }>(USER_ID, date, ex.name);
-    if (!latestDateRow?.session_date) continue;
-    const prevSets = await database
-      .prepare(`
-        SELECT s.weight_kg AS weightKg, s.reps
-        FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id
-        WHERE g.user_id=? AND g.session_date=? AND lower(s.exercise_name)=lower(?) AND s.warmup=0
-        ORDER BY s.set_number
-      `)
-      .all<{ weightKg: number; reps: number }>(USER_ID, latestDateRow.session_date, ex.name);
-    if (prevSets.length === 0) continue;
-    const lastSets = prevSets.map((s) => `${s.weightKg}kg×${s.reps}`).join(', ');
-    const topWeight = Math.max(...prevSets.map((s) => Number(s.weightKg)));
-    const hitMaxAll = prevSets.length >= ex.targetSets && prevSets.every((s) => Number(s.reps) >= ex.maxReps);
-    const hint = hitMaxAll
-      ? `All ${ex.targetSets} sets hit ${ex.maxReps}+ reps → try ${topWeight + 2.5}kg today`
-      : `Match ${topWeight}kg and push for +1 rep per set`;
-    exerciseHints[ex.id] = { lastDate: latestDateRow.session_date, lastSets, hint };
-  }
 
   const currentDate = new Intl.DateTimeFormat('en-CA', { timeZone: profile.timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-  if (date >= currentDate && todayTemplate.weekday !== 0) {
-    await ensureGymSchedulerTask({ date, profile, template: todayTemplate, session: todaySession });
-  }
+  const [exerciseHints, syncedTask] = await Promise.all([
+    batchExerciseHints(database, date, todayTemplate.exercises),
+    date >= currentDate && todayTemplate.weekday !== 0
+      ? ensureGymSchedulerTask({ date, profile, template: todayTemplate, session: todaySession })
+      : Promise.resolve(null),
+  ]);
+
+  const { gymReminderSchedule } = await import('./reminderStore');
+  const reminders = {
+    ...remindersInitial,
+    schedule: gymReminderSchedule(profile),
+    schedulerTaskId: syncedTask?.task?.id ?? remindersInitial.schedulerTaskId,
+  };
+
+  const activity: GymActivityDay[] = rawActivityRows.map((row) => {
+    const status = String(row.status) as GymSession['status'];
+    const durationMinutes = Math.max(0, Number(row.duration_minutes));
+    const workingSets = Number(row.working_sets);
+    const totalReps = Number(row.total_reps);
+    const targetSets = Number(row.target_sets);
+    const completionPoints = status === 'completed' ? 35 : status === 'in_progress' ? 10 : 0;
+    const durationPoints = Math.min(durationMinutes / Math.max(profile.sessionMinutes, 1), 1) * 30;
+    const setPoints = Math.min(workingSets / Math.max(targetSets || 20, 1), 1) * 25;
+    const repPoints = Math.min(totalReps / 250, 1) * 10;
+    const score = Math.round(completionPoints + durationPoints + setPoints + repPoints);
+    const hasWork = status === 'completed' || status === 'in_progress' || workingSets > 0 || durationMinutes > 0;
+    const level: GymActivityDay['level'] = !hasWork ? 0 : score >= 80 ? 4 : score >= 60 ? 3 : score >= 35 ? 2 : 1;
+    return {
+      date: String(row.session_date), status, durationMinutes, workingSets, totalReps,
+      volumeKg: Math.round(Number(row.volume_kg)), score, level,
+    };
+  });
+
   return {
     date, profile, todayTemplate, todaySession, todayCheckIn: checkInFromRow(checkInRow), templates: plan, week,
-    measurements: measurementRows.map(measurementFromRow), personalRecords: await records(database), activity: await activityHistory(database, profile, date),
+    measurements: measurementRows.map(measurementFromRow), personalRecords, activity,
     trends: {
       weight: weightRows.reverse(), weeklyAverageWeight: lastSeven.length ? lastSeven.reduce((sum, item) => sum + Number(item.value), 0) / lastSeven.length : null,
-      totalVolumeKg: Number(totalVolume.total), completedThisWeek, plannedThisWeek: 6, streak,
+      totalVolumeKg: Number(totalVolume?.total ?? 0), completedThisWeek, plannedThisWeek: 6, streak,
     },
     migration: { importedDays: migration?.imported_rows ?? 0, importedAt: migration?.imported_at ?? null },
-    progressPhotoCount: photoCount.count,
-    reminders: await getGymReminderStatus(date, profile),
+    progressPhotoCount: Number(photoCount?.count ?? 0),
+    reminders,
     exerciseHints,
   };
 }

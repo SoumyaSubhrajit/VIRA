@@ -12,14 +12,8 @@ export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
-    const [snapshot, mood] = await Promise.all([
-      getMonitoringSnapshot(),
-      getViraMoodReport({ generateRewards: true }).catch(() => undefined),
-    ]);
-    return NextResponse.json({
-      ...snapshot,
-      mood: mood ?? snapshot.mood,
-    });
+    const snapshot = await getMonitoringSnapshot();
+    return NextResponse.json(snapshot);
   } catch (err) {
     console.error('[api/monitoring] GET error:', err);
     return NextResponse.json({ error: 'Failed to load monitoring state.' }, { status: 500 });

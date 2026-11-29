@@ -35,6 +35,14 @@ async function initialize(): Promise<void> {
   if (initialization) return initialization;
   initialization = (async () => {
   const database = await getSchedulerDb();
+  if (process.env.TURSO_DATABASE_URL) {
+    try {
+      await database.prepare('SELECT 1 FROM gym_reminder_settings WHERE user_id=? LIMIT 1').get(USER_ID);
+      return;
+    } catch {
+      // Schema missing — fall through to CREATE TABLE
+    }
+  }
   await database.exec(`
     CREATE TABLE IF NOT EXISTS gym_reminder_settings (
       user_id TEXT PRIMARY KEY,
@@ -122,16 +130,23 @@ function deliveryFromRow(row: DeliveryRow): GymReminderDelivery {
 }
 
 export async function getGymReminderStatus(date: string, profile: GymProfile): Promise<GymReminderStatus> {
-  const settings = await getGymReminderSettings();
-  const rows = await (await getSchedulerDb()).prepare(`
-    SELECT slot,scheduled_time,status,provider,attempts,sent_at,error
-    FROM gym_reminder_deliveries WHERE user_id=? AND workout_date=? ORDER BY scheduled_time
-  `).all(USER_ID, date) as DeliveryRow[];
+  await initialize();
+  const database = await getSchedulerDb();
+  const [settingsRow, rows, task] = await Promise.all([
+    database.prepare('SELECT enabled,recipient_email,timezone FROM gym_reminder_settings WHERE user_id=?').get(USER_ID) as Promise<SettingsRow>,
+    database.prepare(`
+      SELECT slot,scheduled_time,status,provider,attempts,sent_at,error
+      FROM gym_reminder_deliveries WHERE user_id=? AND workout_date=? ORDER BY scheduled_time
+    `).all(USER_ID, date) as Promise<DeliveryRow[]>,
+    getTask(`gym-os:${date}`),
+  ]);
   return {
-    ...settings,
+    enabled: settingsRow.enabled === 1,
+    recipientEmail: settingsRow.recipient_email,
+    timezone: settingsRow.timezone,
     schedule: gymReminderSchedule(profile),
     deliveries: rows.map(deliveryFromRow),
-    schedulerTaskId: (await getTask(`gym-os:${date}`))?.id ?? null,
+    schedulerTaskId: task?.id ?? null,
   };
 }
 
@@ -194,8 +209,9 @@ export async function ensureGymSchedulerTask(input: {
     || existing.status !== desiredStatus;
   if (changed) {
     await updateTask(id, { ...desired, personalityId: 'builder', priority: 1, reminderMinutes: 0, reminderChannel: 'in_app', status: desiredStatus });
+    return { task: await getTask(id), changed };
   }
-  return { task: await getTask(id), changed };
+  return { task: existing, changed };
 }
 
 export async function claimGymReminder(input: { workoutDate: string; slot: GymReminderSlot; scheduledTime: string; now: Date }): Promise<boolean> {

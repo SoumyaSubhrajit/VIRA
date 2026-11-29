@@ -91,6 +91,18 @@ function databasePath(): string {
 }
 
 async function initialize(db: AsyncDatabase): Promise<void> {
+  if (process.env.TURSO_DATABASE_URL) {
+    try {
+      await Promise.all([
+        db.prepare('SELECT checkin_start_time FROM scheduler_settings WHERE user_id=? LIMIT 1').get(DEFAULT_USER_ID),
+        db.prepare('SELECT end_at FROM scheduler_tasks LIMIT 1').get(),
+        db.prepare('SELECT 1 FROM scheduler_day_plans LIMIT 1').get(),
+      ]);
+      return;
+    } catch {
+      // Missing schema/column — fall through to full DDL initialization
+    }
+  }
   if (!process.env.TURSO_DATABASE_URL) await db.pragma('journal_mode = WAL');
   await db.pragma('foreign_keys = ON');
   await db.exec(`

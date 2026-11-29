@@ -105,11 +105,15 @@ export default function GymOS() {
         const res = await fetch(`/api/gym/os?date=${encodeURIComponent(targetDate)}`, {
           cache: 'no-store',
         });
-        const json = (await res.json()) as GymOsSnapshot;
+        const json = (await res.json()) as GymOsSnapshot & { error?: string };
         if (res.ok) {
           setSnapshot(json);
           syncFormState(json);
+        } else {
+          setNotice(json.error || 'Could not load Gym OS.');
         }
+      } catch {
+        setNotice('Network error loading Gym OS.');
       } finally {
         setLoading(false);
       }
