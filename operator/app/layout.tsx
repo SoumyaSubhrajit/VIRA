@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import './globals.css';
+import GlassThemeProvider from '@/components/GlassThemeProvider';
 
 export const metadata: Metadata = {
   title: 'Operator — Personal Mission Control',
@@ -18,7 +19,9 @@ export default function RootLayout({
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
       </head>
-      <body>{children}</body>
+      <body>
+        <GlassThemeProvider>{children}</GlassThemeProvider>
+      </body>
     </html>
   );
 }

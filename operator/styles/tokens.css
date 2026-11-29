@@ -107,3 +107,105 @@
   --primary-foreground:   #FAF8F5;
   --border:               #E7E2D9;
 }
+
+/* ── Apple Glassmorphism Configurable Tokens ────────────────────────────────── */
+:root {
+  --glass-blur:           22px;
+  --glass-saturate:       185%;
+  --glass-alpha:          0.64;
+  --glass-header-alpha:   0.72;
+  --glass-border-alpha:   0.58;
+  --glass-specular-alpha: 0.78;
+  --glass-radius:         20px;
+}
+
+[data-ui-theme="apple-glass"] {
+  --bg-base:              #EEF2F7;
+  --bg-panel:             rgba(255, 255, 255, var(--glass-alpha));
+  --bg-panel-hover:       rgba(255, 255, 255, calc(var(--glass-alpha) + 0.14));
+  --bg-inset:             rgba(241, 245, 249, 0.58);
+  --bg-header:            rgba(255, 255, 255, var(--glass-header-alpha));
+  --bg-control:           rgba(255, 255, 255, 0.72);
+
+  --border-default:       rgba(255, 255, 255, var(--glass-border-alpha));
+  --border-subtle:        rgba(255, 255, 255, 0.35);
+  --border-hover:         rgba(255, 255, 255, 0.85);
+
+  --text-primary:         #0F172A;
+  --text-muted:           #475569;
+  --text-dim:             #64748B;
+
+  --panel-radius:         var(--glass-radius);
+  --panel-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, var(--glass-specular-alpha)),
+    inset 0 0 0 1px rgba(15, 23, 42, 0.04),
+    0 10px 30px -8px rgba(15, 23, 42, 0.08),
+    0 2px 8px -2px rgba(15, 23, 42, 0.04);
+  --panel-shadow-hover:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    inset 0 0 0 1px rgba(15, 23, 42, 0.06),
+    0 18px 40px -10px rgba(15, 23, 42, 0.13),
+    0 4px 12px -2px rgba(15, 23, 42, 0.06);
+
+  --background:           #EEF2F7;
+  --foreground:           #0F172A;
+  --card:                 rgba(255, 255, 255, var(--glass-alpha));
+  --card-foreground:      #0F172A;
+  --muted:                rgba(241, 245, 249, 0.65);
+  --muted-foreground:     #475569;
+  --border:               rgba(255, 255, 255, var(--glass-border-alpha));
+  --radius:               var(--glass-radius);
+}
+
+[data-ui-theme="apple-glass-dark"] {
+  --bg-base:              #090D16;
+  --bg-panel:             rgba(20, 25, 38, var(--glass-alpha));
+  --bg-panel-hover:       rgba(30, 38, 56, calc(var(--glass-alpha) + 0.12));
+  --bg-inset:             rgba(15, 20, 32, 0.55);
+  --bg-header:            rgba(15, 20, 32, var(--glass-header-alpha));
+  --bg-control:           rgba(28, 35, 52, 0.68);
+
+  --border-default:       rgba(255, 255, 255, calc(var(--glass-border-alpha) * 0.28));
+  --border-subtle:        rgba(255, 255, 255, 0.08);
+  --border-hover:         rgba(255, 255, 255, 0.28);
+
+  --lime:                 #34D399;
+  --lime-dim:             rgba(16, 185, 129, 0.16);
+  --lime-glow:            rgba(52, 211, 153, 0.22);
+
+  --amber:                #FBBF24;
+  --amber-dim:            rgba(245, 158, 11, 0.16);
+  --danger:               #F87171;
+  --danger-dim:           rgba(239, 68, 68, 0.16);
+  --blue:                 #60A5FA;
+  --blue-dim:             rgba(59, 130, 246, 0.16);
+
+  --text-primary:         #F8FAFC;
+  --text-muted:           #CBD5E1;
+  --text-dim:             #94A3B8;
+
+  --panel-radius:         var(--glass-radius);
+  --panel-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, calc(var(--glass-specular-alpha) * 0.24)),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.05),
+    0 16px 40px -10px rgba(0, 0, 0, 0.5),
+    0 2px 10px -2px rgba(0, 0, 0, 0.3);
+  --panel-shadow-hover:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.32),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 22px 50px -12px rgba(0, 0, 0, 0.65),
+    0 4px 16px -2px rgba(0, 0, 0, 0.35);
+
+  --background:           #090D16;
+  --foreground:           #F8FAFC;
+  --card:                 rgba(20, 25, 38, var(--glass-alpha));
+  --card-foreground:      #F8FAFC;
+  --muted:                rgba(30, 41, 59, 0.55);
+  --muted-foreground:     #CBD5E1;
+  --accent:               rgba(16, 185, 129, 0.16);
+  --accent-foreground:    #34D399;
+  --primary:              #F8FAFC;
+  --primary-foreground:   #090D16;
+  --border:               rgba(255, 255, 255, 0.14);
+  --radius:               var(--glass-radius);
+}
