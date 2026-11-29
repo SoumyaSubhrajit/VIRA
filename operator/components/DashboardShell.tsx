@@ -2,10 +2,20 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import type { GymData, FinanceData, CareerData, MemoryEntry } from '@/lib/types';
+import type { MonitoringAlert, MonitoringSnapshot } from '@/lib/monitoring/monitor';
 import GymPanel from './GymPanel';
 import FinancePanel from './FinancePanel';
 import CareerPanel from './CareerPanel';
 import GuidePanel from './GuidePanel';
+import GlassCustomizer from './GlassCustomizer';
+import {
+  applyGlassConfig,
+  DEFAULT_GLASS_CONFIG,
+  isGlassMode,
+  loadGlassConfig,
+  saveGlassConfig,
+  type GlassConfig,
+} from '@/lib/glass-config';
 
 export default function DashboardShell() {
   const [gym, setGym] = useState<GymData | null>(null);
@@ -21,7 +31,22 @@ export default function DashboardShell() {
   const [cmdBusy, setCmdBusy] = useState(false);
   const [cmdResult, setCmdResult] = useState<string | null>(null);
   const [dueReminders, setDueReminders] = useState<Array<{ id: string; title: string; startTime: string }>>([]);
+  const [monitoring, setMonitoring] = useState<MonitoringSnapshot | null>(null);
+  const [sseConnected, setSseConnected] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>('default');
+  const [glassConfig, setGlassConfig] = useState<GlassConfig>(DEFAULT_GLASS_CONFIG);
+
+  useEffect(() => {
+    const loaded = loadGlassConfig();
+    setGlassConfig(loaded);
+    applyGlassConfig(loaded);
+  }, []);
+
+  const handleGlassChange = (next: GlassConfig) => {
+    setGlassConfig(next);
+    applyGlassConfig(next);
+    saveGlassConfig(next);
+  };
 
   const fetchData = async () => {
     const [gRes, fRes, cRes, mRes] = await Promise.all([
@@ -50,7 +75,7 @@ export default function DashboardShell() {
     fetchData().finally(() => setLoadingInitial(false));
   }, []);
 
-  // Poll scheduler every 20s for due in-app & browser notifications
+  // Real-time SSE stream for due reminders, proactive alerts, and 24/7 heartbeat
   useEffect(() => {
     if (typeof window !== 'undefined' && 'Notification' in window) {
       setNotifPermission(Notification.permission);
@@ -74,59 +99,64 @@ export default function DashboardShell() {
       }
     };
 
-    const checkDue = async () => {
-      try {
-        const todayKey = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Asia/Kolkata',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-        }).format(new Date());
-        const res = await fetch(`/api/scheduler?date=${todayKey}`, { cache: 'no-store' });
-        if (!res.ok) return;
-        const json = (await res.json()) as {
-          tasks?: Array<{
-            id: string;
-            title: string;
-            startTime: string;
-            scheduledAt: string;
-            status: string;
-            reminderMinutes: number;
-          }>;
-        };
-        const now = Date.now();
-        const dismissed = getDismissed();
-        const notified = getNotified();
-        const active = (json.tasks ?? []).filter((t) => {
-          if (t.status !== 'planned' || dismissed.has(t.id) || t.id.startsWith('gym-os:')) return false;
-          const sched = new Date(t.scheduledAt).getTime();
-          const trigger = sched - (t.reminderMinutes ?? 0) * 60_000;
-          return now >= trigger && now <= sched + 30 * 60_000;
-        });
+    const applyState = (json: {
+      monitoring?: MonitoringSnapshot;
+      tasks?: Array<{
+        id: string;
+        title: string;
+        startTime: string;
+        scheduledAt: string;
+        status: string;
+        reminderMinutes: number;
+      }>;
+    }) => {
+      if (json.monitoring) {
+        setMonitoring(json.monitoring);
+      }
+      const now = Date.now();
+      const dismissed = getDismissed();
+      const notified = getNotified();
+      const active = (json.tasks ?? []).filter((t) => {
+        if (t.status !== 'planned' || dismissed.has(t.id) || t.id.startsWith('gym-os:')) return false;
+        const sched = new Date(t.scheduledAt).getTime();
+        const trigger = sched - (t.reminderMinutes ?? 0) * 60_000;
+        return now >= trigger && now <= sched + 30 * 60_000;
+      });
 
-        setDueReminders(active.map((t) => ({ id: t.id, title: t.title, startTime: t.startTime })));
+      setDueReminders(active.map((t) => ({ id: t.id, title: t.title, startTime: t.startTime })));
 
-        if ('Notification' in window && Notification.permission === 'granted') {
-          let changed = false;
-          for (const t of active) {
-            if (!notified.has(t.id)) {
-              new Notification(`VIRA Reminder · ${t.startTime}`, { body: t.title });
-              notified.add(t.id);
-              changed = true;
-            }
-          }
-          if (changed) {
-            window.localStorage.setItem('vira-browser-notified', JSON.stringify([...notified].slice(-50)));
+      if ('Notification' in window && Notification.permission === 'granted') {
+        let changed = false;
+        for (const t of active) {
+          if (!notified.has(t.id)) {
+            new Notification(`VIRA Reminder · ${t.startTime}`, { body: t.title });
+            notified.add(t.id);
+            changed = true;
           }
         }
-      } catch {
-        // silent poll failure
+        if (changed) {
+          window.localStorage.setItem('vira-browser-notified', JSON.stringify([...notified].slice(-50)));
+        }
       }
     };
 
-    void checkDue();
-    const timer = setInterval(() => void checkDue(), 20_000);
-    return () => clearInterval(timer);
+    const source = new EventSource('/api/monitoring/stream');
+    source.onopen = () => setSseConnected(true);
+    source.onerror = () => setSseConnected(false);
+    source.addEventListener('state', (event) => {
+      try {
+        const parsed = JSON.parse((event as MessageEvent<string>).data);
+        applyState(parsed);
+        setSseConnected(true);
+      } catch {
+        // ignore malformed SSE frame
+      }
+    });
+
+    return () => {
+      source.close();
+      setSseConnected(false);
+    };
   }, []);
 
   const dismissReminder = (id: string) => {
@@ -148,16 +178,42 @@ export default function DashboardShell() {
     }).catch(() => null);
   };
 
+  const dismissAlert = async (alertId: string) => {
+    setMonitoring((prev) =>
+      prev ? { ...prev, alerts: prev.alerts.filter((a) => a.id !== alertId) } : prev,
+    );
+    const res = await fetch('/api/monitoring', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'dismiss', alertId }),
+    }).catch(() => null);
+    if (res?.ok) {
+      const json = (await res.json()) as { snapshot?: MonitoringSnapshot };
+      if (json.snapshot) setMonitoring(json.snapshot);
+    }
+  };
+
   const handleRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
       await fetchData();
-      const guideRes = await fetch('/api/guide', { method: 'POST' });
+      const [guideRes, monRes] = await Promise.all([
+        fetch('/api/guide', { method: 'POST' }),
+        fetch('/api/monitoring', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'check_now' }),
+        }).catch(() => null),
+      ]);
       if (guideRes.ok) {
         const newEntry = await guideRes.json();
         setMemory((prev) => [newEntry, ...prev]);
         setLastSynced(new Date());
+      }
+      if (monRes?.ok) {
+        const json = (await monRes.json()) as { snapshot?: MonitoringSnapshot };
+        if (json.snapshot) setMonitoring(json.snapshot);
       }
     } catch (err) {
       console.error('Refresh failed', err);
@@ -200,17 +256,30 @@ export default function DashboardShell() {
     day: 'numeric',
   });
 
+  const glassActive = isGlassMode(glassConfig.mode);
+
   return (
-    <div style={{ minHeight: '100vh', background: 'var(--bg-base)' }}>
+    <div
+      className="glass-stage"
+      data-glass-wallpaper={glassConfig.wallpaper}
+      style={{ minHeight: '100vh' }}
+    >
       {/* Top Navigation Bar */}
       <header
+        className={glassActive ? 'glass-surface' : undefined}
         style={{
           position: 'sticky',
           top: 0,
           zIndex: 40,
-          background: 'rgba(255, 255, 255, 0.88)',
-          backdropFilter: 'blur(12px)',
+          background: glassActive ? 'var(--bg-header)' : 'var(--bg-panel)',
+          backdropFilter: glassActive
+            ? 'blur(var(--glass-blur)) saturate(var(--glass-saturate))'
+            : 'blur(12px)',
+          WebkitBackdropFilter: glassActive
+            ? 'blur(var(--glass-blur)) saturate(var(--glass-saturate))'
+            : 'blur(12px)',
           borderBottom: '1px solid var(--border-default)',
+          boxShadow: glassActive ? 'inset 0 -1px 0 rgba(255,255,255,0.2)' : undefined,
         }}
       >
         <div
@@ -301,20 +370,6 @@ export default function DashboardShell() {
                 Gym OS
               </Link>
               <Link
-                href="/scheduler"
-                style={{
-                  padding: '6px 12px',
-                  borderRadius: '6px',
-                  fontSize: '13px',
-                  fontWeight: 500,
-                  color: 'var(--text-muted)',
-                  textDecoration: 'none',
-                  transition: 'color 0.15s ease',
-                }}
-              >
-                Daily Command
-              </Link>
-              <Link
                 href="/finance"
                 style={{
                   padding: '6px 12px',
@@ -360,7 +415,7 @@ export default function DashboardShell() {
           </div>
 
           {/* Right Status Actions */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <div
               style={{
                 display: 'flex',
@@ -368,18 +423,53 @@ export default function DashboardShell() {
                 gap: '8px',
                 fontSize: '12px',
                 color: 'var(--text-muted)',
-                background: '#FFFFFF',
+                background: 'var(--bg-control, var(--bg-panel))',
                 padding: '4px 10px',
-                borderRadius: '6px',
+                borderRadius: '10px',
                 border: '1px solid var(--border-default)',
               }}
             >
               <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{todayStr}</span>
               <span style={{ color: 'var(--border-default)' }}>|</span>
+              <span
+                title={monitoring?.lastTickAt ? `Last 24/7 monitor tick: ${new Date(monitoring.lastTickAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}` : '24/7 Live Stream'}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '11px',
+                  color: sseConnected ? 'var(--lime)' : 'var(--text-muted)',
+                }}
+              >
+                <span
+                  style={{
+                    width: '6px',
+                    height: '6px',
+                    borderRadius: '999px',
+                    background: sseConnected ? 'var(--lime)' : 'var(--text-muted)',
+                  }}
+                />
+                {sseConnected ? 'LIVE' : 'CONNECTING'}
+              </span>
+              {monitoring && monitoring.careerStreak.currentStreak > 0 && (
+                <>
+                  <span style={{ color: 'var(--border-default)' }}>|</span>
+                  <span
+                    title="Career daily proof streak"
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--amber)', fontWeight: 600 }}
+                  >
+                    {monitoring.careerStreak.currentStreak}d streak
+                  </span>
+                </>
+              )}
+              <span style={{ color: 'var(--border-default)' }}>|</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
                 {lastSynced ? `Synced ${lastSynced.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}` : 'Syncing...'}
               </span>
             </div>
+
+            <GlassCustomizer config={glassConfig} onChange={handleGlassChange} />
 
             <button
               className="btn"
@@ -408,15 +498,16 @@ export default function DashboardShell() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
           <form
             onSubmit={handleCommand}
+            className={glassActive ? 'glass-surface' : undefined}
             style={{
               display: 'flex',
               alignItems: 'center',
               gap: '8px',
-              background: '#FFFFFF',
+              background: 'var(--bg-panel)',
               border: '1px solid var(--border-default)',
-              borderRadius: '10px',
+              borderRadius: glassActive ? '16px' : '10px',
               padding: '6px 8px 6px 14px',
-              boxShadow: '0 1px 2px rgba(0,0,0,0.03)',
+              boxShadow: glassActive ? 'var(--panel-shadow)' : '0 1px 2px rgba(0,0,0,0.03)',
             }}
           >
             <span style={{ color: 'var(--lime)', fontWeight: 700, fontSize: '13px' }}>✦</span>
@@ -459,6 +550,45 @@ export default function DashboardShell() {
               </button>
             </div>
           )}
+          {(monitoring?.alerts ?? []).map((alert: MonitoringAlert) => {
+            const isPriority = alert.severity === 'priority';
+            const isWarning = alert.severity === 'warning';
+            const accent = isPriority ? '#ef4444' : isWarning ? 'var(--amber)' : 'var(--lime)';
+            const bg = isPriority ? 'rgba(239, 68, 68, 0.1)' : isWarning ? 'var(--amber-dim)' : 'rgba(163, 198, 57, 0.08)';
+            return (
+              <div
+                key={alert.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  background: bg,
+                  border: `1px solid ${accent}`,
+                  borderRadius: '10px',
+                  padding: '10px 14px',
+                  fontSize: '13px',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ fontWeight: 700, color: accent, fontSize: '12px', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                    {alert.kind} · {alert.title}
+                  </div>
+                  <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-line', lineHeight: 1.5, fontSize: '12.5px' }}>
+                    {alert.body}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void dismissAlert(alert.id)}
+                  className="btn"
+                  style={{ height: '26px', padding: '0 10px', fontSize: '11px', flexShrink: 0 }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            );
+          })}
           {dueReminders.map((rem) => (
             <div
               key={rem.id}

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { dispatchFinanceEmail } from '@/lib/finance/email';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
+import { runMonitoringTick } from '@/lib/monitoring/monitor';
 import { drainNotionOutbox } from '@/lib/notion/sync';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 
@@ -17,12 +18,13 @@ function authorized(request: NextRequest): boolean {
 async function handleTick(request: NextRequest) {
   if (!authorized(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
 
-  const names = ['scheduler', 'gym', 'finance', 'notion'] as const;
+  const names = ['scheduler', 'gym', 'finance', 'notion', 'monitoring'] as const;
   const settled = await Promise.allSettled([
     dispatchDueReminders(),
     dispatchGymReminders(),
     dispatchFinanceEmail(),
     drainNotionOutbox(),
+    runMonitoringTick(),
   ]);
   const results = Object.fromEntries(settled.map((result, index) => [
     names[index],
