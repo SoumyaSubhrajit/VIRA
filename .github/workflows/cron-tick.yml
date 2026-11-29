@@ -1,9 +1,8 @@
 name: VIRA Reminders Cron Dispatch
 
+# Scheduled dispatch is handled reliably by cron-job.org + Vercel daily cron.
+# Keep manual trigger only so GitHub Actions does not send failure emails.
 on:
-  schedule:
-    # Run every 5 minutes
-    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 jobs:
