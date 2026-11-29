@@ -73,6 +73,17 @@ async function ensureMonitoringTables(): Promise<void> {
   if (initialized) return initialized;
   initialized = (async () => {
     const db = await getSchedulerDb();
+    if (process.env.TURSO_DATABASE_URL) {
+      try {
+        await Promise.all([
+          db.prepare('SELECT 1 FROM monitoring_heartbeats LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM monitoring_alerts LIMIT 1').get(),
+        ]);
+        return;
+      } catch {
+        // Tables missing — fall through to DDL
+      }
+    }
     await db.exec(`
       CREATE TABLE IF NOT EXISTS monitoring_heartbeats (
         id TEXT PRIMARY KEY,

@@ -1,7 +1,7 @@
 import { getCareerRoadmap } from '@/lib/careerRoadmap';
 import { getFamilyVaultSnapshot } from '@/lib/family/db';
 import { dailyFinance } from '@/lib/finance/control';
-import { getGymOsSnapshot } from '@/lib/gym/db';
+import { getSchedulerDb } from '@/lib/scheduler/db';
 import type {
   CarryoverAudit,
   GymPulse,
@@ -16,6 +16,158 @@ function shiftDateIst(dateKey: string, delta: number): string {
   return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
 }
 
+type DayGymSummary = {
+  templateName: string;
+  templateFocus: string;
+  weekday: number;
+  status: string;
+  durationMinutes: number;
+  workingSetsLogged: number;
+  targetSetsTotal: number;
+  volumeKg: number;
+  topExerciseName: string | null;
+  topExerciseHint: string | null;
+};
+
+async function fetchCompactGymSummaries(today: string, yesterdayDate: string): Promise<{
+  todayGym: DayGymSummary;
+  yesterdayGym: DayGymSummary;
+  weightKg: number | null;
+  sleepHours: number | null;
+}> {
+  const empty = (dateKey: string): DayGymSummary => ({
+    templateName: 'Scheduled Split',
+    templateFocus: '',
+    weekday: new Date(`${dateKey}T12:00:00Z`).getUTCDay(),
+    status: 'planned',
+    durationMinutes: 0,
+    workingSetsLogged: 0,
+    targetSetsTotal: 0,
+    volumeKg: 0,
+    topExerciseName: null,
+    topExerciseHint: null,
+  });
+
+  try {
+    const db = await getSchedulerDb();
+    const [sessions, sets, overrides, templates, targetRows, checkIn] = await Promise.all([
+      db
+        .prepare(
+          `SELECT id, session_date, template_id, name, status, duration_minutes
+           FROM gym_sessions WHERE user_id='default-user' AND session_date IN (?, ?)`,
+        )
+        .all<{
+          id: string;
+          session_date: string;
+          template_id: string | null;
+          name: string;
+          status: string;
+          duration_minutes: number | null;
+        }>(today, yesterdayDate)
+        .catch(() => []),
+      db
+        .prepare(
+          `SELECT g.session_date, s.exercise_name, s.weight_kg, s.reps
+           FROM gym_set_logs s JOIN gym_sessions g ON g.id = s.session_id
+           WHERE g.user_id='default-user' AND g.session_date IN (?, ?) AND s.warmup = 0`,
+        )
+        .all<{ session_date: string; exercise_name: string; weight_kg: number; reps: number }>(
+          today,
+          yesterdayDate,
+        )
+        .catch(() => []),
+      db
+        .prepare(
+          `SELECT schedule_date, template_id FROM gym_schedule_overrides
+           WHERE user_id='default-user' AND schedule_date IN (?, ?)`,
+        )
+        .all<{ schedule_date: string; template_id: string }>(today, yesterdayDate)
+        .catch(() => []),
+      db
+        .prepare(`SELECT id, weekday, name, focus FROM gym_workout_templates WHERE user_id='default-user' AND active=1`)
+        .all<{ id: string; weekday: number; name: string; focus: string }>()
+        .catch(() => []),
+      db
+        .prepare(
+          `SELECT template_id, SUM(target_sets) AS total_sets,
+             MIN(CASE WHEN exercise_order = 1 THEN name END) AS first_ex
+           FROM gym_template_exercises GROUP BY template_id`,
+        )
+        .all<{ template_id: string; total_sets: number; first_ex: string | null }>()
+        .catch(() => []),
+      db
+        .prepare(`SELECT weight_kg, sleep_hours FROM gym_daily_checkins WHERE user_id='default-user' AND checkin_date=?`)
+        .get<{ weight_kg: number | null; sleep_hours: number | null }>(today)
+        .catch(() => null),
+    ]);
+
+    const targetsByTpl = new Map(targetRows.map((r) => [r.template_id, r]));
+
+    const buildForDate = (dateKey: string): DayGymSummary => {
+      const weekday = new Date(`${dateKey}T12:00:00Z`).getUTCDay();
+      const session = sessions.find((s) => s.session_date === dateKey);
+      const override = overrides.find((o) => o.schedule_date === dateKey);
+      const tpl =
+        (override ? templates.find((t) => t.id === override.template_id) : undefined) ??
+        (session?.template_id ? templates.find((t) => t.id === session.template_id) : undefined) ??
+        templates.find((t) => t.weekday === weekday) ??
+        templates.find((t) => t.weekday === 0);
+
+      const dateSets = sets.filter((s) => s.session_date === dateKey);
+      const volumeKg = Math.round(
+        dateSets.reduce((sum, s) => sum + Number(s.weight_kg || 0) * Number(s.reps || 0), 0),
+      );
+      const tgt = tpl ? targetsByTpl.get(tpl.id) : undefined;
+
+      return {
+        templateName: tpl?.name ?? session?.name ?? 'Scheduled Split',
+        templateFocus: tpl?.focus ?? '',
+        weekday: tpl?.weekday ?? weekday,
+        status: session?.status ?? 'planned',
+        durationMinutes: Number(session?.duration_minutes ?? 0),
+        workingSetsLogged: dateSets.length,
+        targetSetsTotal: Number(tgt?.total_sets ?? 0),
+        volumeKg,
+        topExerciseName: tgt?.first_ex ?? null,
+        topExerciseHint: null,
+      };
+    };
+
+    const todayGym = buildForDate(today);
+    const yesterdayGym = buildForDate(yesterdayDate);
+
+    if (todayGym.topExerciseName) {
+      const prevTop = await db
+        .prepare(
+          `SELECT s.weight_kg, s.reps
+           FROM gym_set_logs s JOIN gym_sessions g ON g.id = s.session_id
+           WHERE g.user_id='default-user' AND g.session_date < ? AND lower(s.exercise_name) = lower(?) AND s.warmup = 0
+           ORDER BY g.session_date DESC, s.set_number ASC LIMIT 6`,
+        )
+        .all<{ weight_kg: number; reps: number }>(today, todayGym.topExerciseName)
+        .catch(() => []);
+      if (prevTop.length > 0) {
+        const topKg = Math.max(...prevTop.map((r) => Number(r.weight_kg)));
+        todayGym.topExerciseHint = `Last top ${topKg}kg (${prevTop[0].reps} reps) — aim +1 rep or clean form`;
+      }
+    }
+
+    return {
+      todayGym,
+      yesterdayGym,
+      weightKg: checkIn?.weight_kg != null ? Number(checkIn.weight_kg) : null,
+      sleepHours: checkIn?.sleep_hours != null ? Number(checkIn.sleep_hours) : null,
+    };
+  } catch {
+    return {
+      todayGym: empty(today),
+      yesterdayGym: empty(yesterdayDate),
+      weightKg: null,
+      sleepHours: null,
+    };
+  }
+}
+
 export async function computeLifePulse(input: {
   today: string;
   day: WarRoomDay;
@@ -25,42 +177,35 @@ export async function computeLifePulse(input: {
 }): Promise<LifePulse> {
   const yesterdayDate = shiftDateIst(input.today, -1);
 
-  const [gymTodaySnap, gymYesterdaySnap, financeToday, familySnap, careerSnap] = await Promise.all([
-    getGymOsSnapshot(input.today).catch(() => null),
-    getGymOsSnapshot(yesterdayDate).catch(() => null),
+  const [gymSummary, financeToday, familySnap, careerSnap] = await Promise.all([
+    fetchCompactGymSummaries(input.today, yesterdayDate),
     dailyFinance().catch(() => null),
     getFamilyVaultSnapshot().catch(() => null),
     getCareerRoadmap().catch(() => null),
   ]);
 
   // 1. Real Today's Gym Proof
-  const todaySets = gymTodaySnap?.todaySession?.sets.filter((s) => !s.warmup) ?? [];
-  const todayTargetSets =
-    gymTodaySnap?.todayTemplate?.exercises.reduce((sum, ex) => sum + ex.targetSets, 0) ?? 0;
-  const todayVolume = todaySets.reduce((sum, s) => sum + Number(s.volumeKg || 0), 0);
-  const firstHintKey = gymTodaySnap?.todayTemplate?.exercises[0]?.id;
-  const firstCue = firstHintKey ? gymTodaySnap?.exerciseHints?.[firstHintKey] : undefined;
-
   const gymToday: GymPulse = {
     date: input.today,
-    workoutName: gymTodaySnap?.todayTemplate?.name ?? 'Scheduled Split',
-    focus: gymTodaySnap?.todayTemplate?.focus ?? '',
-    status: gymTodaySnap?.todaySession?.status ?? 'planned',
-    workingSetsLogged: todaySets.length,
-    targetSetsTotal: todayTargetSets,
-    volumeKg: Math.round(todayVolume),
-    durationMinutes: Number(gymTodaySnap?.todaySession?.durationMinutes ?? 0),
-    weightKg: gymTodaySnap?.todayCheckIn?.weightKg ?? null,
-    sleepHours: gymTodaySnap?.todayCheckIn?.sleepHours ?? null,
-    topOverloadCue: firstCue ? `${gymTodaySnap?.todayTemplate?.exercises[0]?.name}: ${firstCue.hint}` : null,
-    verifiedTrained: todaySets.length > 0,
+    workoutName: gymSummary.todayGym.templateName,
+    focus: gymSummary.todayGym.templateFocus,
+    status: gymSummary.todayGym.status,
+    workingSetsLogged: gymSummary.todayGym.workingSetsLogged,
+    targetSetsTotal: gymSummary.todayGym.targetSetsTotal,
+    volumeKg: gymSummary.todayGym.volumeKg,
+    durationMinutes: gymSummary.todayGym.durationMinutes,
+    weightKg: gymSummary.weightKg,
+    sleepHours: gymSummary.sleepHours,
+    topOverloadCue:
+      gymSummary.todayGym.topExerciseName && gymSummary.todayGym.topExerciseHint
+        ? `${gymSummary.todayGym.topExerciseName}: ${gymSummary.todayGym.topExerciseHint}`
+        : null,
+    verifiedTrained: gymSummary.todayGym.workingSetsLogged > 0,
   };
 
   // 2. Yesterday Carryover Audit (What was promised vs hard proof)
   const yDayRec = input.recentDays.find((d) => d.date === yesterdayDate) ?? null;
   const twoDaysAgoRec = input.recentDays.find((d) => d.date === shiftDateIst(input.today, -2)) ?? null;
-  const ySets = gymYesterdaySnap?.todaySession?.sets.filter((s) => !s.warmup) ?? [];
-  const yVolume = Math.round(ySets.reduce((sum, s) => sum + Number(s.volumeKg || 0), 0));
   const yApplies = input.jobs.filter((j) => j.appliedDate === yesterdayDate).length;
 
   const unfinishedCarryover: string[] = [];
@@ -73,11 +218,12 @@ export async function computeLifePulse(input: {
     }
   }
   if (
-    gymYesterdaySnap?.todayTemplate?.weekday !== 0 &&
-    gymYesterdaySnap?.todayTemplate?.name !== 'Rest / Recovery' &&
-    ySets.length === 0
+    gymSummary.yesterdayGym.weekday !== 0 &&
+    gymSummary.yesterdayGym.templateName !== 'Rest / Recovery' &&
+    gymSummary.yesterdayGym.templateName !== 'Rest' &&
+    gymSummary.yesterdayGym.workingSetsLogged === 0
   ) {
-    unfinishedCarryover.push(`Yesterday Gym (${gymYesterdaySnap?.todayTemplate?.name ?? 'Workout'}) had 0 working sets logged.`);
+    unfinishedCarryover.push(`Yesterday Gym (${gymSummary.yesterdayGym.templateName}) had 0 working sets logged.`);
   }
   if (yApplies === 0) {
     unfinishedCarryover.push('0 job applications logged yesterday — do not skip outreach today.');
@@ -85,9 +231,9 @@ export async function computeLifePulse(input: {
 
   const yesterdayAudit: CarryoverAudit = {
     yesterdayDate,
-    yesterdayWorkoutName: gymYesterdaySnap?.todayTemplate?.name ?? 'Workout',
-    yesterdayGymSets: ySets.length,
-    yesterdayGymVolumeKg: yVolume,
+    yesterdayWorkoutName: gymSummary.yesterdayGym.templateName,
+    yesterdayGymSets: gymSummary.yesterdayGym.workingSetsLogged,
+    yesterdayGymVolumeKg: gymSummary.yesterdayGym.volumeKg,
     yesterdaySprintMinutes: yDayRec?.loggedMinutes ?? 0,
     yesterdayOutcome: yDayRec?.outcome ?? 'none',
     yesterdayPromisedLock: twoDaysAgoRec?.tomorrowLock || yDayRec?.tomorrowLock || '',
@@ -123,7 +269,6 @@ export async function computeLifePulse(input: {
     integrityPenalty += 20;
   }
 
-  // Also check recent 3-day pattern: claiming done repeatedly while 0 applies in 3 days
   const threeDaysAgo = shiftDateIst(input.today, -3);
   const recentApplies3d = input.jobs.filter((j) => j.appliedDate >= threeDaysAgo && j.appliedDate <= input.today).length;
   const recentClaims3d = input.recentDays.filter(

@@ -42,13 +42,25 @@ async function ensureColumn(table: string, column: string, def: string): Promise
 let initialized: Promise<void> | null = null;
 
 async function ensureInitialized(): Promise<void> {
-  if (initialized) return initializationPromise();
+  if (initialized) return initialized;
   initialized = initializationPromise();
   return initialized;
 }
 
 async function initializationPromise(): Promise<void> {
   const db = await getSchedulerDb();
+  if (process.env.TURSO_DATABASE_URL) {
+    try {
+      await Promise.all([
+        db.prepare('SELECT block1_proof FROM war_room_days LIMIT 1').get(),
+        db.prepare('SELECT 1 FROM system_design_topics LIMIT 1').get(),
+        db.prepare('SELECT 1 FROM war_room_brain_logs LIMIT 1').get(),
+      ]);
+      return;
+    } catch {
+      // Schema or column missing — fall through to full DDL
+    }
+  }
   await db.exec(`
     CREATE TABLE IF NOT EXISTS war_room_days (
       date TEXT PRIMARY KEY,

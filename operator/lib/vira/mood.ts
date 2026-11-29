@@ -25,6 +25,17 @@ async function ensureMoodTables(): Promise<void> {
   if (moodTablesReady) return moodTablesReady;
   moodTablesReady = (async () => {
     const db = await getSchedulerDb();
+    if (process.env.TURSO_DATABASE_URL) {
+      try {
+        await Promise.all([
+          db.prepare('SELECT 1 FROM vira_reward_drops LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM vira_mood_config LIMIT 1').get(),
+        ]);
+        return;
+      } catch {
+        // Tables not yet created — fall through to CREATE TABLE
+      }
+    }
     await db.exec(`
       CREATE TABLE IF NOT EXISTS vira_reward_drops (
         date_key TEXT PRIMARY KEY,

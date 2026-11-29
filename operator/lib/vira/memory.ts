@@ -19,6 +19,18 @@ async function ensureInitialized(): Promise<void> {
   if (initialized) return initialized;
   initialized = (async () => {
     const db = await getSchedulerDb();
+    if (process.env.TURSO_DATABASE_URL) {
+      try {
+        await Promise.all([
+          db.prepare('SELECT resume_text FROM vira_profile WHERE user_id=? LIMIT 1').get(DEFAULT_USER_ID),
+          db.prepare('SELECT embedding_json FROM vira_memories LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM vira_mcp_servers LIMIT 1').get(),
+        ]);
+        return;
+      } catch {
+        // Missing table/column — fall through to full initialization
+      }
+    }
     await db.exec(`
       CREATE TABLE IF NOT EXISTS vira_profile (
         user_id TEXT PRIMARY KEY,
