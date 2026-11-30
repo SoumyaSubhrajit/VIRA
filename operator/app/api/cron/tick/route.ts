@@ -1,14 +1,15 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { dispatchFamilyReminders } from '@/lib/family/reminders';
 import { dispatchFinanceEmail } from '@/lib/finance/email';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
-import { runMonitoringTick } from '@/lib/monitoring/monitor';
+import { runBackgroundIntelSweep, runMonitoringTick } from '@/lib/monitoring/monitor';
 import { drainNotionOutbox } from '@/lib/notion/sync';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 import { dispatchScheduledWhatsAppBriefings } from '@/lib/whatsapp/notify';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 function authorized(request: NextRequest): boolean {
   if (request.headers.get('x-vercel-cron') === '1') return true;
@@ -28,8 +29,13 @@ async function handleTick(request: NextRequest) {
     dispatchFamilyReminders(),
     dispatchScheduledWhatsAppBriefings(),
     drainNotionOutbox(),
-    runMonitoringTick(),
+    runMonitoringTick(new Date(), { includeBackgroundIntel: false }),
   ]);
+
+  after(async () => {
+    await runBackgroundIntelSweep().catch(() => null);
+  });
+
   const results = Object.fromEntries(settled.map((result, index) => [
     names[index],
     result.status === 'fulfilled'

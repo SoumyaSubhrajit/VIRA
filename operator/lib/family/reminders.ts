@@ -1,5 +1,5 @@
 import { composeFamilyVaultEmail } from '@/lib/mail/composers';
-import { sendViraMail } from '@/lib/mail/deliver';
+import { resolveViraRecipient, sendViraMail } from '@/lib/mail/deliver';
 import { adaptSubjectToMood, renderViraEmail } from '@/lib/mail/template';
 import { getViraMoodReport } from '@/lib/vira/mood';
 import { createTask, getSchedulerSettings } from '@/lib/scheduler/db';
@@ -74,25 +74,28 @@ export async function dispatchFamilyReminders(now = new Date()): Promise<{
       reminderChannel: 'in_app',
     }).catch(() => null);
 
-    if (settings?.emailEnabled && settings.reminderEmail) {
-      const mood = await getViraMoodReport({ generateRewards: false, now }).catch(() => null);
-      const composed = composeFamilyVaultEmail({
-        holder: ev.holder,
-        title: ev.title,
-        kindLabel: label,
-        dueDate: ev.dueDate,
-        daysUntil: ev.daysUntil,
-        amount: ev.amount,
-        now,
-      });
-      const rendered = await renderViraEmail({ ...composed.email, mood });
-      const res = await sendViraMail({
-        to: settings.reminderEmail,
-        subject: adaptSubjectToMood(composed.subject, mood),
-        text: rendered.text,
-        html: rendered.html,
-      });
-      if (res.sent) emailed += 1;
+    if (settings?.emailEnabled !== false) {
+      const recipient = await resolveViraRecipient(settings?.reminderEmail);
+      if (recipient) {
+        const mood = await getViraMoodReport({ generateRewards: false, now }).catch(() => null);
+        const composed = composeFamilyVaultEmail({
+          holder: ev.holder,
+          title: ev.title,
+          kindLabel: label,
+          dueDate: ev.dueDate,
+          daysUntil: ev.daysUntil,
+          amount: ev.amount,
+          now,
+        });
+        const rendered = await renderViraEmail({ ...composed.email, mood });
+        const res = await sendViraMail({
+          to: recipient,
+          subject: adaptSubjectToMood(composed.subject, mood),
+          text: rendered.text,
+          html: rendered.html,
+        });
+        if (res.sent) emailed += 1;
+      }
     }
   }
 

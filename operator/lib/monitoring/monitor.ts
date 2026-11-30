@@ -236,7 +236,59 @@ function formatINR(value: number): string {
   }).format(value);
 }
 
-export async function runMonitoringTick(now = new Date()): Promise<{
+export async function runBackgroundIntelSweep(now = new Date()): Promise<{
+  radarRefreshed: boolean;
+  alertsCreated: number;
+}> {
+  await ensureMonitoringTables();
+  const { dateKey: today } = istParts(now);
+  let radarRefreshed = false;
+  let alertsCreated = 0;
+
+  try {
+    const db = await getSchedulerDb();
+    const radarMarker = await db
+      .get<{ fetched_date: string }>(
+        'SELECT fetched_date FROM tech_radar_items ORDER BY fetched_date DESC LIMIT 1',
+      )
+      .catch(() => undefined);
+    if (!radarMarker || radarMarker.fetched_date !== today) {
+      await getTechRadar(true);
+      radarRefreshed = true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    const intel = await refreshMarketIntel(false);
+    const hiringMatches = intel.filter((i) => i.kind === 'hiring').slice(0, 2);
+    const blindSpot = intel.find((i) => i.kind === 'blind_spot' || i.kind === 'public_market');
+    if (intel.length > 0 && (hiringMatches.length > 0 || blindSpot)) {
+      const summaryLines = [
+        ...hiringMatches.map((h) => `Hiring: ${h.title}`),
+        ...(blindSpot ? [`Market/Signal: ${blindSpot.title} — ${blindSpot.whyItMattersForYou}`] : []),
+      ].join('\n');
+      const created = await createAlertIfNew({
+        kind: 'briefing',
+        severity: 'info',
+        title: `VIRA Background Intel · ${today}`,
+        body: summaryLines,
+        dedupeKey: `vira:intel:${today}`,
+      });
+      if (created) alertsCreated += 1;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return { radarRefreshed, alertsCreated };
+}
+
+export async function runMonitoringTick(
+  now = new Date(),
+  options?: { includeBackgroundIntel?: boolean },
+): Promise<{
   alertsCreated: number;
   briefingGenerated: boolean;
   radarRefreshed: boolean;
@@ -248,14 +300,45 @@ export async function runMonitoringTick(now = new Date()): Promise<{
   let briefingGenerated = false;
   let radarRefreshed = false;
 
+  const db = await getSchedulerDb();
+  const [hb, existingKeysRows] = await Promise.all([
+    db.get<HeartbeatRow>("SELECT * FROM monitoring_heartbeats WHERE id = 'global'").catch(() => null),
+    db
+      .all<{ dedupe_key: string }>(
+        'SELECT dedupe_key FROM monitoring_alerts WHERE dedupe_key IN (?, ?)',
+        `briefing:${today}`,
+        `career:nudge:${today}`,
+      )
+      .catch(() => []),
+  ]);
+
+  const existingKeys = new Set(existingKeysRows.map((r) => r.dedupe_key));
+  let prevStatus: Record<string, unknown> = {};
+  if (hb?.status_json) {
+    try {
+      prevStatus = JSON.parse(hb.status_json) as Record<string, unknown>;
+    } catch {
+      prevStatus = {};
+    }
+  }
+
+  const lastFinanceMs = typeof prevStatus.lastFinanceCheckAt === 'string'
+    ? Date.parse(prevStatus.lastFinanceCheckAt)
+    : 0;
+  const needBriefing = minutes >= 7 * 60 && minutes <= 11 * 60 && !existingKeys.has(`briefing:${today}`);
+  const needCareerCheck = minutes >= 20 * 60 && !existingKeys.has(`career:nudge:${today}`);
+  const needFinanceCheck = needBriefing || !lastFinanceMs || now.getTime() - lastFinanceMs >= 45 * 60_000;
+
   const [finance, roadmap, gym, tasks, warRoom, cachedIntel, mood] = await Promise.all([
-    getFinanceData('default-user').catch(() => null),
-    getCareerRoadmap().catch(() => null),
-    getGymOsSnapshot(today).catch(() => null),
-    getTasksForDate(today).catch(() => []),
-    getWarRoomSnapshot(today).catch(() => null),
-    listMarketIntel(6).catch(() => []),
-    getViraMoodReport({ generateRewards: true, now }).catch(() => null),
+    needFinanceCheck ? getFinanceData('default-user').catch(() => null) : Promise.resolve(null),
+    needBriefing || needCareerCheck ? getCareerRoadmap().catch(() => null) : Promise.resolve(null),
+    needBriefing ? getGymOsSnapshot(today).catch(() => null) : Promise.resolve(null),
+    needBriefing ? getTasksForDate(today).catch(() => []) : Promise.resolve([]),
+    needBriefing ? getWarRoomSnapshot(today).catch(() => null) : Promise.resolve(null),
+    needBriefing ? listMarketIntel(6).catch(() => []) : Promise.resolve([]),
+    needBriefing || needCareerCheck || needFinanceCheck
+      ? getViraMoodReport({ generateRewards: needBriefing, now }).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   // 1. Finance Budget Watchdog
@@ -450,52 +533,21 @@ export async function runMonitoringTick(now = new Date()): Promise<{
     }
   }
 
-  // 4. Tech Radar Daily Pre-warm
-  try {
-    const db = await getSchedulerDb();
-    const radarMarker = await db.get<{ fetched_date: string }>(
-      'SELECT fetched_date FROM tech_radar_items ORDER BY fetched_date DESC LIMIT 1',
-    ).catch(() => undefined);
-    if (!radarMarker || radarMarker.fetched_date !== today) {
-      await getTechRadar(true);
-      radarRefreshed = true;
-    }
-  } catch {
-    // non-fatal if radar table doesn't exist yet or upstream is slow
-  }
-
-  // 4b. Autonomous VIRA Market, Hiring & Blind-Spot Intel Scan
-  try {
-    const intel = await refreshMarketIntel(false);
-    const hiringMatches = intel.filter((i) => i.kind === 'hiring').slice(0, 2);
-    const blindSpot = intel.find((i) => i.kind === 'blind_spot' || i.kind === 'public_market');
-    if (intel.length > 0 && (hiringMatches.length > 0 || blindSpot)) {
-      const summaryLines = [
-        ...hiringMatches.map((h) => `Hiring: ${h.title}`),
-        ...(blindSpot ? [`Market/Signal: ${blindSpot.title} — ${blindSpot.whyItMattersForYou}`] : []),
-      ].join('\n');
-      const created = await createAlertIfNew({
-        kind: 'briefing',
-        severity: 'info',
-        title: `VIRA Background Intel · ${today}`,
-        body: summaryLines,
-        dedupeKey: `vira:intel:${today}`,
-      });
-      if (created) alertsCreated += 1;
-    }
-  } catch {
-    // non-fatal if upstream market feeds fail
+  if (options?.includeBackgroundIntel) {
+    const bg = await runBackgroundIntelSweep(now);
+    radarRefreshed = bg.radarRefreshed;
+    alertsCreated += bg.alertsCreated;
   }
 
   // 5. Record 24/7 Heartbeat
-  const db = await getSchedulerDb();
   const statusPayload = JSON.stringify({
     today,
-    financeOk: Boolean(finance),
-    careerOk: Boolean(roadmap),
-    gymOk: Boolean(gym),
-    plannedTasksToday: tasks.filter((t) => t.status === 'planned').length,
-    careerStreak: streak.currentStreak,
+    lastFinanceCheckAt: needFinanceCheck ? now.toISOString() : (prevStatus.lastFinanceCheckAt ?? null),
+    financeOk: Boolean(finance) || Boolean(prevStatus.financeOk),
+    careerOk: Boolean(roadmap) || Boolean(prevStatus.careerOk),
+    gymOk: Boolean(gym) || Boolean(prevStatus.gymOk),
+    plannedTasksToday: tasks.length ? tasks.filter((t) => t.status === 'planned').length : Number(prevStatus.plannedTasksToday ?? 0),
+    careerStreak: roadmap ? streak.currentStreak : Number(prevStatus.careerStreak ?? 0),
     alertsCreated,
     briefingGenerated,
     radarRefreshed,
@@ -516,7 +568,7 @@ export async function runMonitoringTick(now = new Date()): Promise<{
     alertsCreated,
     briefingGenerated,
     radarRefreshed,
-    careerStreak: streak.currentStreak,
+    careerStreak: roadmap ? streak.currentStreak : Number(prevStatus.careerStreak ?? 0),
   };
 }
 
