@@ -1,6 +1,6 @@
 const cron = require('node-cron');
 
-const baseUrl = process.env.VERA_BASE_URL || 'http://localhost:3000';
+const baseUrl = process.env.VERA_BASE_URL || process.env.VERA_PUBLIC_URL || 'http://localhost:3000';
 
 cron.schedule('* * * * *', async () => {
   try {
@@ -116,4 +116,17 @@ cron.schedule('*/5 * * * *', async () => {
   }
 }, { timezone: 'Asia/Kolkata' });
 
-console.log('VERA Scheduler running. Reminders check every minute; Obsidian and Notion sync every five minutes; finance import runs daily at 2:15 AM IST.');
+// Run unified cron tick (Monitoring, Family Vault, Heartbeat) every 5 minutes.
+cron.schedule('*/5 * * * *', async () => {
+  try {
+    const headers = process.env.SCHEDULER_SECRET
+      ? { Authorization: `Bearer ${process.env.SCHEDULER_SECRET}` }
+      : undefined;
+    const result = await callEndpoint('/api/cron/tick', { method: 'POST', headers });
+    if (!result.ok) console.warn('[Cron tick] Partial failures:', result);
+  } catch (error) {
+    console.error('[Cron tick] Failed:', error.message);
+  }
+}, { timezone: 'Asia/Kolkata' });
+
+console.log('VERA Scheduler running. Reminders check every minute; Monitoring/Notion/Obsidian run every five minutes; finance import runs daily at 2:15 AM IST.');

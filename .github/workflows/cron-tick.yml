@@ -1,16 +1,30 @@
 name: VIRA Reminders Cron Dispatch
 
-# Scheduled dispatch is handled reliably by cron-job.org + Vercel daily cron.
-# Keep manual trigger only so GitHub Actions does not send failure emails.
+# Runs every 10 minutes on GitHub Actions alongside Vercel daily cron & cron-job.org
+# so Gym OS, Scheduler Tasks, Morning Briefing, Finance, and Family Vault emails never miss.
 on:
+  schedule:
+    - cron: '*/10 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: vira-cron-tick
+  cancel-in-progress: false
 
 jobs:
   dispatch-tick:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - name: Trigger VIRA Cron Tick
+        env:
+          SCHEDULER_SECRET: ${{ secrets.SCHEDULER_SECRET }}
         run: |
-          curl -fsS -X POST https://vira-two-tau.vercel.app/api/cron/tick \
-            -H "Authorization: Bearer ${{ secrets.SCHEDULER_SECRET }}" \
+          if [ -z "$SCHEDULER_SECRET" ]; then
+            echo "ERROR: SCHEDULER_SECRET secret is not configured in GitHub repository settings."
+            exit 1
+          fi
+          curl -fsS --retry 2 --retry-delay 5 --max-time 55 \
+            -X POST https://vira-two-tau.vercel.app/api/cron/tick \
+            -H "Authorization: Bearer ${SCHEDULER_SECRET}" \
             -H "Content-Type: application/json"

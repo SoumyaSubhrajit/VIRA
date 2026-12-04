@@ -1,14 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { dispatchFamilyReminders } from '@/lib/family/reminders';
+import { dispatchFinanceEmail } from '@/lib/finance/email';
+import { dispatchGymReminders } from '@/lib/gym/reminders';
 import {
   dismissMonitoringAlert,
   getMonitoringSnapshot,
   runMonitoringTick,
 } from '@/lib/monitoring/monitor';
+import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 import { getViraMoodReport, setViraMoodOverride } from '@/lib/vira/mood';
 import type { ViraMoodState } from '@/lib/vira/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 export async function GET() {
   try {
@@ -38,6 +43,28 @@ export async function POST(request: NextRequest) {
       const tickResult = await runMonitoringTick();
       const snapshot = await getMonitoringSnapshot();
       return NextResponse.json({ ok: true, tickResult, snapshot });
+    }
+
+    if (body.action === 'run_tick_now') {
+      const [scheduler, gym, finance, family, monitoring] = await Promise.allSettled([
+        dispatchDueReminders(),
+        dispatchGymReminders(),
+        dispatchFinanceEmail(),
+        dispatchFamilyReminders(),
+        runMonitoringTick(new Date(), { includeBackgroundIntel: false }),
+      ]);
+      const snapshot = await getMonitoringSnapshot();
+      return NextResponse.json({
+        ok: true,
+        results: {
+          scheduler: scheduler.status === 'fulfilled' ? scheduler.value : { error: String(scheduler.reason) },
+          gym: gym.status === 'fulfilled' ? gym.value : { error: String(gym.reason) },
+          finance: finance.status === 'fulfilled' ? finance.value : { error: String(finance.reason) },
+          family: family.status === 'fulfilled' ? family.value : { error: String(family.reason) },
+          monitoring: monitoring.status === 'fulfilled' ? monitoring.value : { error: String(monitoring.reason) },
+        },
+        snapshot,
+      });
     }
 
     if (body.action === 'set_mood' && body.state) {

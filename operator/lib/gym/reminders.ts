@@ -1,3 +1,4 @@
+import { googleOAuthConfigured } from '@/lib/google/auth';
 import { getGoogleTaskLink } from '@/lib/google/db';
 import { syncTaskToGoogle } from '@/lib/google/sync';
 import { getSchedulerDb, getTasksForDate } from '@/lib/scheduler/db';
@@ -40,33 +41,61 @@ function zonedParts(now: Date, timezone: string): { date: string; minutes: numbe
   return { date: `${get('year')}-${get('month')}-${get('day')}`, minutes: Number(get('hour')) * 60 + Number(get('minute')) };
 }
 
-export function getDueGymReminder(now: Date, snapshot: GymOsSnapshot): DueGymReminder | null {
+const TERMINAL_SESSION_SKIP_SLOTS = new Set<GymReminderSlot>([
+  'launch',
+  'checkpoint-1',
+  'checkpoint-2',
+  'checkpoint-3',
+]);
+
+function slotWindowEndMinutes(
+  schedule: GymReminderScheduleItem[],
+  index: number,
+  scheduledMinutes: number,
+): number {
+  const slot = schedule[index].slot;
+  if (slot === 'briefing') return Math.min(1439, scheduledMinutes + 240);
+  if (slot === 'debrief') return Math.min(1439, scheduledMinutes + 240);
+
+  const next = schedule[index + 1];
+  const nextScheduled = next ? timeToMinutes(next.time) : scheduledMinutes + 30;
+  const untilNext = nextScheduled > scheduledMinutes ? nextScheduled - 1 : scheduledMinutes + 25;
+  return Math.min(1439, Math.max(scheduledMinutes + 9, Math.min(scheduledMinutes + 25, untilNext)));
+}
+
+function evaluateDueGymSlots(now: Date, snapshot: GymOsSnapshot): {
+  workoutDate: string;
+  due: GymReminderScheduleItem[];
+  exactMatch: GymReminderScheduleItem | null;
+} {
   const current = zonedParts(now, snapshot.reminders.timezone);
   const schedule = gymReminderSchedule(snapshot.profile);
-  const attempted = new Set(snapshot.reminders.deliveries.map((d) => d.slot));
+  const deliveryBySlot = new Map(snapshot.reminders.deliveries.map((d) => [d.slot, d]));
+  const sessionCompleted = snapshot.todaySession?.status === 'completed';
 
-  // 1. Prefer an exact slot within its normal 9-minute window (preserves strict order)
-  const exact = schedule.find((item) => {
-    const scheduled = timeToMinutes(item.time);
-    return current.minutes >= scheduled && current.minutes <= scheduled + 9;
-  });
-  if (exact) return { workoutDate: current.date, slot: exact };
+  const exactMatch =
+    schedule.find((item) => {
+      const scheduled = timeToMinutes(item.time);
+      return current.minutes >= scheduled && current.minutes <= scheduled + 9;
+    }) ?? null;
 
-  // 2. Resilient catch-up for Vercel Hobby / GitHub cron jitter:
-  // Ensure Morning Briefing (up to +60m) and Post-Workout Debrief (up to +180m) still send once per day
-  const catchup = schedule.find((item) => {
-    if (attempted.has(item.slot)) return false;
+  const due = schedule.filter((item, index) => {
+    const existing = deliveryBySlot.get(item.slot);
+    if (existing?.status === 'sent' || (existing?.attempts ?? 0) >= 5) return false;
+    if (sessionCompleted && TERMINAL_SESSION_SKIP_SLOTS.has(item.slot)) return false;
+
     const scheduled = timeToMinutes(item.time);
-    if (item.slot === 'briefing') {
-      return current.minutes >= scheduled && current.minutes <= scheduled + 60;
-    }
-    if (item.slot === 'debrief') {
-      return current.minutes >= scheduled && current.minutes <= scheduled + 180;
-    }
-    return false;
+    const windowEnd = slotWindowEndMinutes(schedule, index, scheduled);
+    return current.minutes >= scheduled && current.minutes <= windowEnd;
   });
 
-  return catchup ? { workoutDate: current.date, slot: catchup } : null;
+  return { workoutDate: current.date, due, exactMatch };
+}
+
+export function getDueGymReminder(now: Date, snapshot: GymOsSnapshot): DueGymReminder | null {
+  const { workoutDate, due, exactMatch } = evaluateDueGymSlots(now, snapshot);
+  if (due.length > 0) return { workoutDate, slot: due[0] };
+  return exactMatch ? { workoutDate, slot: exactMatch } : null;
 }
 
 function escapeHtml(value: string): string {
@@ -355,6 +384,7 @@ async function deliver(input: { to: string; subject: string; html: string; text:
 }
 
 async function synchronizeTask(snapshot: GymOsSnapshot) {
+  if (!googleOAuthConfigured()) return;
   const sync = await ensureGymSchedulerTask({ date: snapshot.date, profile: snapshot.profile, template: snapshot.todayTemplate, session: snapshot.todaySession });
   if (!sync.task) return;
   const link = await getGoogleTaskLink(sync.task.id);
@@ -368,14 +398,60 @@ export async function dispatchGymReminders(now = new Date()) {
   const snapshot = await getGymOsSnapshot(local.date);
   if (snapshot.todayTemplate.weekday === 0) return { status: 'rest-day', sent: 0, failed: 0 };
   await synchronizeTask(snapshot);
-  const due = getDueGymReminder(now, snapshot);
-  if (!due) return { status: 'not-due', sent: 0, failed: 0 };
-  const claimed = await claimGymReminder({ workoutDate: due.workoutDate, slot: due.slot.slot, scheduledTime: due.slot.time, now });
-  if (!claimed) return { status: 'already-attempted', slot: due.slot.slot, sent: 0, failed: 0 };
-  const content = await emailContent(due.slot.slot, snapshot);
-  const result = await deliver({ to: settings.recipientEmail, ...content });
-  await completeGymReminder({ workoutDate: due.workoutDate, slot: due.slot.slot, sent: result.sent, provider: result.provider, error: result.error, now });
-  return { status: result.sent ? 'sent' : 'failed', slot: due.slot.slot, provider: result.provider ?? null, sent: result.sent ? 1 : 0, failed: result.sent ? 0 : 1, error: result.error };
+
+  const { workoutDate, due, exactMatch } = evaluateDueGymSlots(now, snapshot);
+  if (due.length === 0) {
+    return exactMatch
+      ? { status: 'already-attempted', slot: exactMatch.slot, sent: 0, failed: 0 }
+      : { status: 'not-due', sent: 0, failed: 0 };
+  }
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let primarySlot: GymReminderSlot | undefined;
+  let lastProvider: 'gmail' | 'resend' | null = null;
+  let lastError: string | undefined;
+  const sentSlots: GymReminderSlot[] = [];
+
+  for (const item of due) {
+    const claimed = await claimGymReminder({ workoutDate, slot: item.slot, scheduledTime: item.time, now });
+    if (!claimed) continue;
+
+    primarySlot ??= item.slot;
+    const content = await emailContent(item.slot, snapshot);
+    const result = await deliver({ to: settings.recipientEmail, ...content });
+    await completeGymReminder({
+      workoutDate,
+      slot: item.slot,
+      sent: result.sent,
+      provider: result.provider,
+      error: result.error,
+      now,
+    });
+
+    if (result.provider) lastProvider = result.provider;
+    if (result.sent) {
+      sentCount += 1;
+      sentSlots.push(item.slot);
+    } else {
+      failedCount += 1;
+      lastError = result.error;
+    }
+  }
+
+  if (sentCount === 0 && failedCount === 0) {
+    return { status: 'already-attempted', slot: due[0].slot, sent: 0, failed: 0 };
+  }
+
+  return {
+    status: sentCount > 0 ? 'sent' : 'failed',
+    slot: sentSlots[0] ?? primarySlot,
+    slots: sentSlots,
+    provider: lastProvider,
+    sent: sentCount,
+    failed: failedCount,
+    error: lastError,
+  };
 }
 
 export async function sendGymReminderTest(date: string) {

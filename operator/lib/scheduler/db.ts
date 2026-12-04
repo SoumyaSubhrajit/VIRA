@@ -483,7 +483,8 @@ export async function deleteTask(id: string, userId = DEFAULT_USER_ID): Promise<
 }
 
 export async function getPendingReminderTasks(now = new Date(), userId = DEFAULT_USER_ID): Promise<SchedulerTask[]> {
-  const lower = new Date(now.getTime() - 30 * 60_000).toISOString();
+  const graceMs = 120 * 60_000;
+  const lower = new Date(now.getTime() - graceMs).toISOString();
   const upper = new Date(now.getTime() + 24 * 60 * 60_000).toISOString();
   const rows = await (await getSchedulerDb())
     .prepare(`
@@ -500,7 +501,7 @@ export async function getPendingReminderTasks(now = new Date(), userId = DEFAULT
   return rows.map(mapTask).filter((task) => {
     const scheduled = new Date(task.scheduledAt).getTime();
     const trigger = scheduled - task.reminderMinutes * 60_000;
-    return now.getTime() >= trigger && now.getTime() <= scheduled + 30 * 60_000;
+    return now.getTime() >= trigger && now.getTime() <= scheduled + graceMs;
   });
 }
 

@@ -5,12 +5,30 @@ let initialization: Promise<void> | null = null;
 
 export async function controlDb() {
   const db = await getSchedulerDb();
-  initialization ??= db.exec(`CREATE TABLE IF NOT EXISTS finance_reviews (source_id TEXT PRIMARY KEY, category TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT '');
-    CREATE TABLE IF NOT EXISTS finance_merchant_rules (merchant_key TEXT PRIMARY KEY, category TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS finance_preferences (id INTEGER PRIMARY KEY CHECK(id=1), daily_limit REAL NOT NULL DEFAULT 0, email_enabled INTEGER NOT NULL DEFAULT 1, email_time TEXT NOT NULL DEFAULT '21:00');
-    INSERT OR IGNORE INTO finance_preferences(id) VALUES(1);
-    CREATE TABLE IF NOT EXISTS finance_email_deliveries (day TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT);
-    CREATE TABLE IF NOT EXISTS finance_ai_reports (month TEXT PRIMARY KEY, report TEXT NOT NULL, created_at TEXT NOT NULL);`);
+  if (!initialization) {
+    initialization = (async () => {
+      if (process.env.TURSO_DATABASE_URL) {
+        try {
+          await Promise.all([
+            db.prepare('SELECT 1 FROM finance_preferences WHERE id=1 LIMIT 1').get(),
+            db.prepare('SELECT 1 FROM finance_email_deliveries LIMIT 1').get(),
+            db.prepare('SELECT 1 FROM finance_reviews LIMIT 1').get(),
+            db.prepare('SELECT 1 FROM finance_merchant_rules LIMIT 1').get(),
+            db.prepare('SELECT 1 FROM finance_ai_reports LIMIT 1').get(),
+          ]);
+          return;
+        } catch {
+          // Missing schema — fall through to DDL
+        }
+      }
+      await db.exec(`CREATE TABLE IF NOT EXISTS finance_reviews (source_id TEXT PRIMARY KEY, category TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS finance_merchant_rules (merchant_key TEXT PRIMARY KEY, category TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS finance_preferences (id INTEGER PRIMARY KEY CHECK(id=1), daily_limit REAL NOT NULL DEFAULT 0, email_enabled INTEGER NOT NULL DEFAULT 1, email_time TEXT NOT NULL DEFAULT '21:00');
+        INSERT OR IGNORE INTO finance_preferences(id) VALUES(1);
+        CREATE TABLE IF NOT EXISTS finance_email_deliveries (day TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT);
+        CREATE TABLE IF NOT EXISTS finance_ai_reports (month TEXT PRIMARY KEY, report TEXT NOT NULL, created_at TEXT NOT NULL);`);
+    })();
+  }
   await initialization;
   return db;
 }

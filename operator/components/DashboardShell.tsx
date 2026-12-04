@@ -33,6 +33,8 @@ export default function DashboardShell() {
 
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [dispatchingMail, setDispatchingMail] = useState(false);
+  const [dispatchNotice, setDispatchNotice] = useState<string | null>(null);
   const [lastSynced, setLastSynced] = useState<Date | null>(null);
   const [cmdText, setCmdText] = useState('');
   const [cmdBusy, setCmdBusy] = useState(false);
@@ -207,6 +209,50 @@ export default function DashboardShell() {
     }
   };
 
+  const triggerFullMailTick = async () => {
+    if (dispatchingMail) return;
+    setDispatchingMail(true);
+    setDispatchNotice(null);
+    try {
+      const res = await fetch('/api/monitoring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'run_tick_now' }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        snapshot?: MonitoringSnapshot;
+        results?: {
+          scheduler?: { sent?: number; failed?: number };
+          gym?: { sent?: number; failed?: number; status?: string };
+          finance?: { status?: string };
+          family?: { emailed?: number };
+          monitoring?: { briefingGenerated?: boolean };
+        };
+      };
+      if (json.snapshot) setMonitoring(json.snapshot);
+      if (!res.ok || !json.ok) {
+        setDispatchNotice('Mail dispatch check failed — see server logs.');
+      } else {
+        const sentCount =
+          Number(json.results?.scheduler?.sent ?? 0) +
+          Number(json.results?.gym?.sent ?? 0) +
+          (json.results?.finance?.status === 'sent' ? 1 : 0) +
+          Number(json.results?.family?.emailed ?? 0) +
+          (json.results?.monitoring?.briefingGenerated ? 1 : 0);
+        setDispatchNotice(
+          sentCount > 0
+            ? `Dispatched ${sentCount} due email${sentCount === 1 ? '' : 's'} and updated cron heartbeat.`
+            : 'Checked all queues — no pending email slots due right now (heartbeat updated).',
+        );
+      }
+    } catch {
+      setDispatchNotice('Network error while running mail dispatch.');
+    } finally {
+      setDispatchingMail(false);
+    }
+  };
+
   const handleRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
@@ -217,7 +263,7 @@ export default function DashboardShell() {
         fetch('/api/monitoring', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'check_now' }),
+          body: JSON.stringify({ action: 'run_tick_now' }),
         }).catch(() => null),
       ]);
       if (guideRes.ok) {
@@ -269,6 +315,21 @@ export default function DashboardShell() {
     month: 'short',
     day: 'numeric',
   });
+
+  const lastTickMs = monitoring?.lastTickAt ? Date.parse(monitoring.lastTickAt) : 0;
+  const tickAgeMinutes =
+    lastTickMs > 0 && Number.isFinite(lastTickMs)
+      ? Math.max(0, Math.floor((Date.now() - lastTickMs) / 60_000))
+      : null;
+  const cronStale = monitoring !== null && (tickAgeMinutes === null || tickAgeMinutes > 25);
+  const cronAgeLabel =
+    tickAgeMinutes === null
+      ? 'never'
+      : tickAgeMinutes < 60
+        ? `${tickAgeMinutes}m ago`
+        : tickAgeMinutes < 1440
+          ? `${Math.floor(tickAgeMinutes / 60)}h ago`
+          : `${Math.floor(tickAgeMinutes / 1440)}d ago`;
 
   const glassActive = isGlassMode(glassConfig.mode);
 
@@ -488,14 +549,24 @@ export default function DashboardShell() {
               <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{todayStr}</span>
               <span style={{ color: 'var(--border-default)' }}>|</span>
               <span
-                title={monitoring?.lastTickAt ? `Last 24/7 monitor tick: ${new Date(monitoring.lastTickAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}` : '24/7 Live Stream'}
+                title={
+                  monitoring?.lastTickAt
+                    ? `Last 24/7 cron tick: ${new Date(monitoring.lastTickAt).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}`
+                    : sseConnected
+                      ? 'SSE stream connected, waiting for first cron tick'
+                      : 'Connecting to 24/7 Live Stream'
+                }
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '5px',
                   fontFamily: 'var(--font-mono)',
                   fontSize: '11px',
-                  color: sseConnected ? 'var(--lime)' : 'var(--text-muted)',
+                  color: cronStale
+                    ? 'var(--amber)'
+                    : sseConnected
+                      ? 'var(--lime)'
+                      : 'var(--text-muted)',
                 }}
               >
                 <span
@@ -503,10 +574,18 @@ export default function DashboardShell() {
                     width: '6px',
                     height: '6px',
                     borderRadius: '999px',
-                    background: sseConnected ? 'var(--lime)' : 'var(--text-muted)',
+                    background: cronStale
+                      ? '#ef4444'
+                      : sseConnected
+                        ? 'var(--lime)'
+                        : 'var(--text-muted)',
                   }}
                 />
-                {sseConnected ? 'LIVE' : 'CONNECTING'}
+                {!sseConnected
+                  ? 'CONNECTING'
+                  : cronStale
+                    ? `CRON IDLE · ${cronAgeLabel}`
+                    : `LIVE · ${cronAgeLabel}`}
               </span>
               {monitoring && monitoring.careerStreak.currentStreak > 0 && (
                 <>
@@ -617,6 +696,44 @@ export default function DashboardShell() {
               >
                 Enable browser alerts
               </button>
+            </div>
+          )}
+          {cronStale && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                background: 'var(--amber-dim)',
+                border: '1px solid var(--amber)',
+                borderRadius: '10px',
+                padding: '10px 14px',
+                fontSize: '12.5px',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                <div style={{ fontWeight: 700, color: 'var(--amber)', fontSize: '11.5px', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                  Background Mail Cron Idle · Last Tick {cronAgeLabel}
+                </div>
+                <div style={{ color: 'var(--text-primary)' }}>
+                  Automatic Gym, Task, Finance, and Briefing emails pause unless `/api/cron/tick` is triggered on schedule.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                disabled={dispatchingMail}
+                onClick={() => void triggerFullMailTick()}
+                style={{ height: '30px', padding: '0 12px', fontSize: '11.5px', flexShrink: 0 }}
+              >
+                {dispatchingMail ? 'Dispatching...' : 'Dispatch Pending Mail'}
+              </button>
+            </div>
+          )}
+          {dispatchNotice && (
+            <div style={{ fontSize: '12px', color: 'var(--lime)', fontWeight: 500, paddingLeft: '6px' }}>
+              {dispatchNotice}
             </div>
           )}
           {(monitoring?.alerts ?? []).map((alert: MonitoringAlert) => {

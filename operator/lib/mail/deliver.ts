@@ -21,6 +21,57 @@ export interface ViraMailDispatchResult {
 
 const DEFAULT_PUBLIC_APP_URL = 'https://vira-two-tau.vercel.app';
 const DEFAULT_RECIPIENT_EMAIL = 'soumyasubhrajit@gmail.com';
+const MAIL_TIMEOUT_MS = 12_000;
+const RESEND_MIN_GAP_MS = 600;
+
+let resendQueue: Promise<unknown> = Promise.resolve();
+let lastResendAt = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function scheduleResend<T>(fn: () => Promise<T>): Promise<T> {
+  const run = resendQueue.catch(() => undefined).then(async () => {
+    const waitMs = Math.max(0, lastResendAt + RESEND_MIN_GAP_MS - Date.now());
+    if (waitMs > 0) await sleep(waitMs);
+    try {
+      return await fn();
+    } finally {
+      lastResendAt = Date.now();
+    }
+  });
+  resendQueue = run.catch(() => undefined);
+  return run;
+}
+
+function isTransientResendError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('too many requests') ||
+    lower.includes('rate') ||
+    lower.includes('429') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset')
+  );
+}
 
 /**
  * Resolves the canonical public URL for VIRA deep links inside emails.
@@ -96,12 +147,20 @@ export async function sendViraMail(
     };
   }
 
-  const gmail = await sendWithConnectedGmail({
-    to: recipient,
-    subject: input.subject,
-    html: input.html,
-    text: input.text,
-  });
+  const gmail = await withTimeout(
+    sendWithConnectedGmail({
+      to: recipient,
+      subject: input.subject,
+      html: input.html,
+      text: input.text,
+    }),
+    MAIL_TIMEOUT_MS,
+    'Gmail send',
+  ).catch((err) => ({
+    attempted: true,
+    sent: false,
+    error: err instanceof Error ? err.message : 'Gmail delivery failed.',
+  }));
   if (gmail.sent) {
     return { sent: true, provider: 'gmail', recipient };
   }
@@ -115,26 +174,46 @@ export async function sendViraMail(
     };
   }
 
-  try {
-    const resend = new Resend(apiKey);
-    const from = resolveViraFromAddress();
-    const res = await resend.emails.send({
-      from,
-      to: [recipient],
-      subject: input.subject,
-      html: input.html,
-      text: input.text,
-    });
-    if (res.error) {
+  const resend = new Resend(apiKey);
+  const from = resolveViraFromAddress();
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const res = await scheduleResend(() =>
+        withTimeout(
+          resend.emails.send({
+            from,
+            to: [recipient],
+            subject: input.subject,
+            html: input.html,
+            text: input.text,
+          }),
+          MAIL_TIMEOUT_MS,
+          'Resend send',
+        ),
+      );
+      if (!res.error) {
+        return { sent: true, recipient, provider: 'resend' };
+      }
+      if (attempt < 2 && isTransientResendError(res.error.message)) {
+        await sleep(1100);
+        continue;
+      }
       return { sent: false, recipient, provider: 'resend', error: res.error.message };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Resend delivery failed.';
+      if (attempt < 2 && isTransientResendError(message)) {
+        await sleep(1100);
+        continue;
+      }
+      return {
+        sent: false,
+        recipient,
+        provider: 'resend',
+        error: message,
+      };
     }
-    return { sent: true, recipient, provider: 'resend' };
-  } catch (err) {
-    return {
-      sent: false,
-      recipient,
-      provider: 'resend',
-      error: err instanceof Error ? err.message : 'Resend delivery failed.',
-    };
   }
+
+  return { sent: false, recipient, provider: 'resend', error: 'Resend delivery failed.' };
 }

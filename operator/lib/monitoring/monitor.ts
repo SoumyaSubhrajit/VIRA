@@ -194,7 +194,7 @@ async function createAlertIfNew(input: {
   sendEmail?: boolean;
   emailSubject?: string;
   emailInput?: ViraEmailInput;
-}): Promise<boolean> {
+}): Promise<{ created: boolean; emailSent: boolean }> {
   await ensureMonitoringTables();
   const db = await getSchedulerDb();
   const id = crypto.randomUUID();
@@ -212,9 +212,24 @@ async function createAlertIfNew(input: {
     nowIso,
   );
 
-  if (inserted.changes === 0) return false;
+  let targetId: string = id;
+  const created = inserted.changes > 0;
+  let alreadyEmailed = false;
 
-  if (input.sendEmail) {
+  if (!created) {
+    const existing = await db
+      .get<{ id: string; email_sent: number }>(
+        'SELECT id, email_sent FROM monitoring_alerts WHERE dedupe_key = ?',
+        input.dedupeKey,
+      )
+      .catch(() => undefined);
+    if (!existing) return { created: false, emailSent: false };
+    targetId = existing.id;
+    alreadyEmailed = Boolean(existing.email_sent);
+  }
+
+  let emailSent = alreadyEmailed;
+  if (input.sendEmail && !alreadyEmailed) {
     const sent = await sendProactiveEmail(
       input.emailSubject || `VIRA · ${input.title}`,
       input.title,
@@ -222,10 +237,11 @@ async function createAlertIfNew(input: {
       input.emailInput,
     );
     if (sent) {
-      await db.run('UPDATE monitoring_alerts SET email_sent = 1 WHERE id = ?', id);
+      await db.run('UPDATE monitoring_alerts SET email_sent = 1 WHERE id = ?', targetId);
+      emailSent = true;
     }
   }
-  return true;
+  return { created, emailSent };
 }
 
 function formatINR(value: number): string {
@@ -269,14 +285,14 @@ export async function runBackgroundIntelSweep(now = new Date()): Promise<{
         ...hiringMatches.map((h) => `Hiring: ${h.title}`),
         ...(blindSpot ? [`Market/Signal: ${blindSpot.title} — ${blindSpot.whyItMattersForYou}`] : []),
       ].join('\n');
-      const created = await createAlertIfNew({
+      const alertRes = await createAlertIfNew({
         kind: 'briefing',
         severity: 'info',
         title: `VIRA Background Intel · ${today}`,
         body: summaryLines,
         dedupeKey: `vira:intel:${today}`,
       });
-      if (created) alertsCreated += 1;
+      if (alertRes.created) alertsCreated += 1;
     }
   } catch {
     // non-fatal
@@ -304,15 +320,17 @@ export async function runMonitoringTick(
   const [hb, existingKeysRows] = await Promise.all([
     db.get<HeartbeatRow>("SELECT * FROM monitoring_heartbeats WHERE id = 'global'").catch(() => null),
     db
-      .all<{ dedupe_key: string }>(
-        'SELECT dedupe_key FROM monitoring_alerts WHERE dedupe_key IN (?, ?)',
+      .all<{ dedupe_key: string; email_sent: number; severity: string }>(
+        'SELECT dedupe_key, email_sent, severity FROM monitoring_alerts WHERE dedupe_key IN (?, ?)',
         `briefing:${today}`,
         `career:nudge:${today}`,
       )
       .catch(() => []),
   ]);
 
-  const existingKeys = new Set(existingKeysRows.map((r) => r.dedupe_key));
+  const existingByKey = new Map(existingKeysRows.map((r) => [r.dedupe_key, r]));
+  const briefingAlert = existingByKey.get(`briefing:${today}`);
+  const careerAlert = existingByKey.get(`career:nudge:${today}`);
   let prevStatus: Record<string, unknown> = {};
   if (hb?.status_json) {
     try {
@@ -325,8 +343,11 @@ export async function runMonitoringTick(
   const lastFinanceMs = typeof prevStatus.lastFinanceCheckAt === 'string'
     ? Date.parse(prevStatus.lastFinanceCheckAt)
     : 0;
-  const needBriefing = minutes >= 7 * 60 && minutes <= 11 * 60 && !existingKeys.has(`briefing:${today}`);
-  const needCareerCheck = minutes >= 20 * 60 && !existingKeys.has(`career:nudge:${today}`);
+  const needBriefing = minutes >= 7 * 60 && minutes <= 16 * 60 && !briefingAlert?.email_sent;
+  const careerAlreadyHandled = Boolean(
+    careerAlert && (careerAlert.email_sent === 1 || careerAlert.severity === 'info'),
+  );
+  const needCareerCheck = minutes >= 20 * 60 && !careerAlreadyHandled;
   const needFinanceCheck = needBriefing || !lastFinanceMs || now.getTime() - lastFinanceMs >= 45 * 60_000;
 
   const [finance, roadmap, gym, tasks, warRoom, cachedIntel, mood] = await Promise.all([
@@ -355,7 +376,7 @@ export async function runMonitoringTick(
         now,
       });
       const isOver = ratio >= 1.0;
-      const created = await createAlertIfNew({
+      const alertRes = await createAlertIfNew({
         kind: 'budget',
         severity: isOver ? 'priority' : 'warning',
         title: composed.email.headline,
@@ -365,20 +386,20 @@ export async function runMonitoringTick(
         emailSubject: adaptSubjectToMood(composed.subject, mood),
         emailInput: { ...composed.email, mood },
       });
-      if (created) alertsCreated += 1;
+      if (alertRes.created) alertsCreated += 1;
     }
 
     for (const cat of finance.categories) {
       if (cat.budget > 0 && cat.spent / cat.budget >= 0.9) {
         const catPct = Math.round((cat.spent / cat.budget) * 100);
-        const created = await createAlertIfNew({
+        const alertRes = await createAlertIfNew({
           kind: 'budget',
           severity: catPct >= 100 ? 'priority' : 'warning',
           title: `${cat.name} at ${catPct}% of budget`,
           body: `${cat.name} spend is ${formatINR(cat.spent)} / ${formatINR(cat.budget)} this month.`,
           dedupeKey: `cat:${monthKey}:${cat.name}:90`,
         });
-        if (created) alertsCreated += 1;
+        if (alertRes.created) alertsCreated += 1;
       }
     }
   }
@@ -395,7 +416,7 @@ export async function runMonitoringTick(
       goalTitle: roadmap.goalTitle,
       now,
     });
-    const created = await createAlertIfNew({
+    const alertRes = await createAlertIfNew({
       kind: 'career',
       severity: streak.currentStreak > 0 ? 'warning' : 'info',
       title: composedCareer.email.headline,
@@ -407,17 +428,16 @@ export async function runMonitoringTick(
       emailSubject: adaptSubjectToMood(composedCareer.subject, mood),
       emailInput: { ...composedCareer.email, mood },
     });
-    if (created) alertsCreated += 1;
+    if (alertRes.created) alertsCreated += 1;
   }
 
-  // 3. Daily Morning AI Executive Briefing (07:00 - 11:00 IST)
-  if (minutes >= 7 * 60 && minutes <= 11 * 60) {
-    const db = await getSchedulerDb();
-    const existing = await db.get<{ id: string }>(
-      'SELECT id FROM monitoring_alerts WHERE dedupe_key = ?',
+  // 3. Daily Morning AI Executive Briefing (07:00 - 16:00 IST with catch-up/retry)
+  if (minutes >= 7 * 60 && minutes <= 16 * 60) {
+    const existing = await db.get<{ id: string; email_sent: number }>(
+      'SELECT id, email_sent FROM monitoring_alerts WHERE dedupe_key = ?',
       `briefing:${today}`,
     );
-    if (!existing) {
+    if (!existing || existing.email_sent === 0) {
       try {
         const todayGym = gym?.week.find((w) => w.date === today);
         const plannedTasks = tasks
@@ -513,7 +533,7 @@ export async function runMonitoringTick(
           now,
         });
 
-        const created = await createAlertIfNew({
+        const alertRes = await createAlertIfNew({
           kind: 'briefing',
           severity: 'info',
           title: `Morning Briefing · ${today}`,
@@ -523,10 +543,8 @@ export async function runMonitoringTick(
           emailSubject: adaptSubjectToMood(composedBrief.subject, mood),
           emailInput: { ...composedBrief.email, mood },
         });
-        if (created) {
-          alertsCreated += 1;
-          briefingGenerated = true;
-        }
+        if (alertRes.created) alertsCreated += 1;
+        if (alertRes.emailSent) briefingGenerated = true;
       } catch (err) {
         console.error('[monitoring] briefing failed:', err);
       }

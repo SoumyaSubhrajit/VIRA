@@ -79,7 +79,8 @@ export function getDueCheckInSlot(now: Date, settings: SchedulerSettings): DueCh
   }
 
   const slotOffset = Math.floor(elapsed / interval) * interval;
-  if (slotOffset > duration || elapsed - slotOffset > 9) return null;
+  const graceMinutes = Math.min(29, Math.max(9, interval - 1));
+  if (slotOffset > duration || elapsed - slotOffset > graceMinutes) return null;
   const absoluteSlotMinutes = start + slotOffset;
   const slotDate = addDays(planDate, Math.floor(absoluteSlotMinutes / 1440));
   const slotTime = minutesToTime(absoluteSlotMinutes);
@@ -146,10 +147,34 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
     return { sent: 0, failed: 0, skipped: 1, reason: 'Email reminders are disabled or no reminder email is configured.' };
   }
 
-  const [tasks, mood] = await Promise.all([
-    getPendingReminderTasks(now),
-    getViraMoodReport({ generateRewards: true, now }).catch(() => null),
-  ]);
+  const tasks = await getPendingReminderTasks(now);
+  const checkInSlot = getDueCheckInSlot(now, settings);
+
+  let checkInReady = false;
+  let planTasks: SchedulerTask[] = [];
+  if (checkInSlot) {
+    const plan = await getDayPlan(checkInSlot.planDate);
+    const lastSent = plan.hourlyLastSentAt ? zonedParts(new Date(plan.hourlyLastSentAt), settings.timezone) : null;
+    const lastSlotKey = lastSent ? `${lastSent.dateKey}T${minutesToTime(lastSent.minutes)}` : null;
+    planTasks = plan.locked ? await getTasksForDate(checkInSlot.planDate) : [];
+    const progress = planProgress(planTasks, settings.timezone);
+    const allCompleted = progress.total > 0 && progress.completed === progress.total;
+    const finalProgressAlreadySent = allCompleted
+      && Boolean(plan.hourlyLastSentAt)
+      && new Date(plan.hourlyLastSentAt as string).getTime() >= latestCompletionTime(planTasks);
+    checkInReady = Boolean(
+      plan.locked &&
+        planTasks.length > 0 &&
+        (!lastSlotKey || lastSlotKey < checkInSlot.slotKey) &&
+        !finalProgressAlreadySent,
+    );
+  }
+
+  if (tasks.length === 0 && !checkInReady) {
+    return { sent: 0, failed: 0, skipped: 0, taskRemindersSent: 0, focusCheckInsSent: 0 };
+  }
+
+  const mood = await getViraMoodReport({ generateRewards: true, now }).catch(() => null);
   let sent = 0;
   let failed = 0;
   let taskRemindersSent = 0;
@@ -190,19 +215,10 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
     }
   }
 
-  const checkInSlot = getDueCheckInSlot(now, settings);
-  if (checkInSlot) {
-    const plan = await getDayPlan(checkInSlot.planDate);
-    const lastSent = plan.hourlyLastSentAt ? zonedParts(new Date(plan.hourlyLastSentAt), settings.timezone) : null;
-    const lastSlotKey = lastSent ? `${lastSent.dateKey}T${minutesToTime(lastSent.minutes)}` : null;
-    const planTasks = plan.locked ? await getTasksForDate(checkInSlot.planDate) : [];
+  if (checkInSlot && checkInReady) {
     const progress = planProgress(planTasks, settings.timezone);
     const allCompleted = progress.total > 0 && progress.completed === progress.total;
-    const finalProgressAlreadySent = allCompleted
-      && Boolean(plan.hourlyLastSentAt)
-      && new Date(plan.hourlyLastSentAt as string).getTime() >= latestCompletionTime(planTasks);
-
-    if (plan.locked && planTasks.length > 0 && (!lastSlotKey || lastSlotKey < checkInSlot.slotKey) && !finalProgressAlreadySent) {
+    {
       const focusTask = taskForCheckIn(planTasks, now);
       const personality = focusTask ? PERSONALITY_BY_ID[focusTask.personalityId] : null;
       const objective = allCompleted

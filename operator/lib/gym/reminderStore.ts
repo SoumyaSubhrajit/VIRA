@@ -221,8 +221,8 @@ export async function claimGymReminder(input: { workoutDate: string; slot: GymRe
     const existing = await transaction.prepare(`
       SELECT status,attempts,last_attempt_at FROM gym_reminder_deliveries WHERE user_id=? AND workout_date=? AND slot=?
     `).get(USER_ID, input.workoutDate, input.slot) as { status: string; attempts: number; last_attempt_at: string | null } | undefined;
-    if (existing?.status === 'sent' || (existing?.attempts ?? 0) >= 3) return false;
-    if (existing?.status === 'sending' && existing.last_attempt_at && input.now.getTime() - new Date(existing.last_attempt_at).getTime() < 5 * 60_000) return false;
+    if (existing?.status === 'sent' || (existing?.attempts ?? 0) >= 5) return false;
+    if (existing?.status === 'sending' && existing.last_attempt_at && input.now.getTime() - new Date(existing.last_attempt_at).getTime() < 2 * 60_000) return false;
     await transaction.prepare(`
       INSERT INTO gym_reminder_deliveries(user_id,workout_date,slot,scheduled_time,status,provider,attempts,last_attempt_at,sent_at,error)
       VALUES(?,?,?,?,'sending',NULL,1,?,NULL,NULL)

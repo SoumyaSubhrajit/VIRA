@@ -58,6 +58,7 @@ export async function sendWithConnectedGmail(input: {
       url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
       method: 'POST',
       data: { raw: base64Url(message) },
+      timeout: 10_000,
     });
     return { attempted: true, sent: true, messageId: response.data.id ?? undefined };
   } catch (error) {

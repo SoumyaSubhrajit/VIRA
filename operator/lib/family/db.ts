@@ -42,6 +42,19 @@ async function ensureInitialized(): Promise<void> {
   if (initialization) return initialization;
   initialization = (async () => {
     const db = await getSchedulerDb();
+    if (process.env.TURSO_DATABASE_URL) {
+      try {
+        await Promise.all([
+          db.prepare('SELECT 1 FROM family_policies LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM family_documents LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM family_monthly_entries LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM family_reminder_deliveries LIMIT 1').get(),
+        ]);
+        return;
+      } catch {
+        // Missing tables — fall through to DDL
+      }
+    }
     await db.exec(`
       CREATE TABLE IF NOT EXISTS family_policies (
         id TEXT PRIMARY KEY,
@@ -718,6 +731,20 @@ export async function claimFamilyReminderDelivery(input: {
     )
     .run(dedupeKey, input.policyId, input.kind, input.dueDate, input.milestoneDays, new Date().toISOString());
   return res.changes > 0;
+}
+
+export async function releaseFamilyReminderDelivery(input: {
+  policyId: string;
+  kind: string;
+  dueDate: string;
+  milestoneDays: number;
+}): Promise<void> {
+  await ensureInitialized();
+  const db = await getSchedulerDb();
+  const dedupeKey = `${input.policyId}:${input.kind}:${input.dueDate}:${input.milestoneDays}`;
+  await db
+    .prepare('DELETE FROM family_reminder_deliveries WHERE dedupe_key = ?')
+    .run(dedupeKey);
 }
 
 export async function buildFamilyAiContext(): Promise<string> {

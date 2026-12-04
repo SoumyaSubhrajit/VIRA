@@ -135,6 +135,9 @@ async function processEvent(event: NotionOutboxEvent): Promise<void> {
 }
 
 export async function drainNotionOutbox(limit = 50) {
+  if (!process.env.NOTION_TOKEN?.trim()) {
+    return { configured: false, processed: 0, failed: 0 };
+  }
   const settings = await getNotionSettings();
   if (!settings.enabled || !settings.workItemsDataSourceId || !settings.dailyLogsDataSourceId) {
     return { configured: false, processed: 0, failed: 0 };
