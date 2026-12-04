@@ -47,6 +47,31 @@ const MOCK: FinanceData = {
 
 let cachedFinanceInflight: { at: number; promise: Promise<FinanceData> } | null = null;
 
+function istYearMonth(now = new Date()): { year: number; month: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(now);
+  const get = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((part) => part.type === type)?.value);
+  return { year: get('year'), month: get('month') };
+}
+
+function istMonthBounds(now = new Date()): { startIso: string; endIso: string } {
+  const { year, month } = istYearMonth(now);
+  const key = `${year}-${String(month).padStart(2, '0')}`;
+  const next = new Date(Date.UTC(year, month, 1));
+  const nextKey = `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, '0')}`;
+  return {
+    startIso: new Date(`${key}-01T00:00:00+05:30`).toISOString(),
+    endIso: new Date(`${nextKey}-01T00:00:00+05:30`).toISOString(),
+  };
+}
+
+function financeMonthLabel(now = new Date()): string {
+  return new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric', timeZone: 'Asia/Kolkata' }).format(now);
+}
+
 export async function getFinanceData(userId: string): Promise<FinanceData> {
   const nowMs = Date.now();
   if (cachedFinanceInflight && nowMs - cachedFinanceInflight.at < 15_000) {
@@ -62,19 +87,20 @@ export async function getFinanceData(userId: string): Promise<FinanceData> {
 
 async function loadFinanceData(_userId: string): Promise<FinanceData> {
   const now = new Date();
+  const { year: istYear, month: istMonth } = istYearMonth(now);
   const foldConnected = await isFoldConnected().catch(() => false);
 
   // 1. Try querying Fold live spending summary & balances first
   if (foldConnected) try {
     const [spendingSummary, balanceData, netWorthData, recentTx] = await Promise.all([
-      fetchFoldSpendingSummary(now.getMonth() + 1, now.getFullYear()).catch(() => null),
+      fetchFoldSpendingSummary(istMonth, istYear).catch(() => null),
       fetchFoldTotalBalance().catch(() => null),
       fetchFoldNetWorth().catch(() => null),
       fetchFoldRecentTransactions(200).catch(() => null),
     ]);
 
     if (spendingSummary && spendingSummary.categories) {
-      const monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const monthPrefix = `${istYear}-${String(istMonth).padStart(2, '0')}`;
       const monthDebitTx = (recentTx?.transactions ?? []).filter(
         (tx) => tx.type === 'DEBIT' && tx.date.startsWith(monthPrefix),
       );
@@ -100,7 +126,7 @@ async function loadFinanceData(_userId: string): Promise<FinanceData> {
       const netWorth = netWorthData?.total;
 
       return {
-        month: now.toLocaleString('en-IN', { month: 'long', year: 'numeric' }),
+        month: financeMonthLabel(now),
         totalSpent,
         totalBudget,
         savingsRate: totalBudget > totalSpent ? Math.max(0, (totalBudget - totalSpent) / totalBudget) : 0,
@@ -118,26 +144,16 @@ async function loadFinanceData(_userId: string): Promise<FinanceData> {
   }
 
   // 2. Fallback to local SQLite transactions if available
-  const start = new Date(now.getFullYear(), now.getMonth(), 1);
-  const end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-  const transactions = await getFinanceTransactionsForMonth(start.toISOString(), end.toISOString());
+  const { startIso, endIso } = istMonthBounds(now);
+  const transactions = await getFinanceTransactionsForMonth(startIso, endIso);
   const importState = await getFinanceImportState();
 
   if (transactions.length === 0 && !importState.lastImportAt) {
     return { ...MOCK, foldConnected };
   }
 
-  const budgetByCategory: Record<string, number> = {
-    Rent: 12000,
-    Food: 8000,
-    Transport: 2500,
-    Gym: 1500,
-    Entertainment: 3000,
-    Misc: 5000,
-  };
-  const spentByCategory: Record<string, number> = Object.fromEntries(
-    Object.keys(budgetByCategory).map((name) => [name, 0])
-  );
+  const budgetByCategory = DEFAULT_BUDGETS;
+  const spentByCategory: Record<string, number> = {};
   let income = 0;
   let totalSpent = 0;
   for (const transaction of transactions) {
@@ -149,16 +165,17 @@ async function loadFinanceData(_userId: string): Promise<FinanceData> {
     }
   }
   const totalBudget = Object.values(budgetByCategory).reduce((sum, value) => sum + value, 0);
+  const categoryNames = Array.from(new Set([...Object.keys(budgetByCategory), ...Object.keys(spentByCategory)]));
 
   return {
-    month: now.toLocaleString('en-IN', { month: 'long', year: 'numeric' }),
+    month: financeMonthLabel(now),
     totalSpent,
     totalBudget,
     savingsRate: income > 0 ? Math.max(0, (income - totalSpent) / income) : 0,
-    categories: Object.entries(budgetByCategory).map(([name, budget]) => ({
+    categories: categoryNames.map((name) => ({
       name,
       spent: spentByCategory[name] ?? 0,
-      budget,
+      budget: budgetByCategory[name] ?? 0,
     })),
     isMock: false,
     transactionCount: transactions.length,

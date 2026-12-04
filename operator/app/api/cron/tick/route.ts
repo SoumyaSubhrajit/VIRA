@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { after, NextRequest, NextResponse } from 'next/server';
 import { dispatchFamilyReminders } from '@/lib/family/reminders';
 import { dispatchFinanceEmail } from '@/lib/finance/email';
@@ -7,16 +6,11 @@ import { runBackgroundIntelSweep, runMonitoringTick } from '@/lib/monitoring/mon
 import { drainNotionOutbox } from '@/lib/notion/sync';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 import { dispatchScheduledWhatsAppBriefings } from '@/lib/whatsapp/notify';
+import { bearerMatches } from '@/lib/security/safeEqual';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
-
-function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
-}
 
 function authorized(request: NextRequest): boolean {
   const secrets = [process.env.SCHEDULER_SECRET?.trim(), process.env.CRON_SECRET?.trim()].filter(
@@ -25,11 +19,7 @@ function authorized(request: NextRequest): boolean {
   if (secrets.length === 0) return process.env.NODE_ENV !== 'production';
 
   const authHeader = request.headers.get('authorization')?.trim() ?? '';
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (secrets.some((secret) => safeEqual(token, secret))) return true;
-  }
-
+  if (secrets.some((secret) => bearerMatches(authHeader, secret))) return true;
   return request.headers.get('x-vercel-cron') === '1';
 }
 

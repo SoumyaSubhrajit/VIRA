@@ -6,7 +6,7 @@ export type FinanceDirection = 'debit' | 'credit';
 
 export interface FinanceTransactionInput {
   sourceId: string;
-  source: 'gmail' | 'statement' | 'device';
+  source: 'gmail' | 'statement' | 'device' | 'fold';
   amount: number;
   direction: FinanceDirection;
   merchant: string;
@@ -71,13 +71,14 @@ function initialize(): Promise<void> {
 
 export async function saveFinanceTransaction(input: FinanceTransactionInput): Promise<boolean> {
   await initialize();
+  const amount = Math.round(Number(input.amount) * 100) / 100;
   const result = await (await getSchedulerDb()).prepare(`
     INSERT OR IGNORE INTO finance_transactions (
       id, source_id, source, amount, direction, merchant, category,
       occurred_at, reference, subject, sender, imported_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    crypto.randomUUID(), input.sourceId, input.source, input.amount, input.direction,
+    crypto.randomUUID(), input.sourceId, input.source, amount, input.direction,
     input.merchant, input.category, input.occurredAt, input.reference, input.subject, input.sender,
     new Date().toISOString()
   );
@@ -184,12 +185,12 @@ export async function getFinanceMonthSummaries(): Promise<FinanceMonthSummary[]>
   await initialize();
   return await (await getSchedulerDb()).prepare(`
     SELECT
-      substr(occurred_at, 1, 7) AS month,
+      strftime('%Y-%m', occurred_at, '+330 minutes') AS month,
       COUNT(*) AS transactionCount,
       ROUND(SUM(CASE WHEN direction = 'debit' THEN amount ELSE 0 END), 2) AS spent,
       ROUND(SUM(CASE WHEN direction = 'credit' THEN amount ELSE 0 END), 2) AS received
     FROM finance_transactions
-    GROUP BY substr(occurred_at, 1, 7)
+    GROUP BY strftime('%Y-%m', occurred_at, '+330 minutes')
     ORDER BY month DESC
   `).all<FinanceMonthSummary>();
 }
@@ -200,7 +201,7 @@ export async function getFinanceHistoryTransactions(month: string) {
     SELECT source_id AS sourceId, amount, direction, merchant, category,
       occurred_at AS occurredAt, reference, source
     FROM finance_transactions
-    WHERE substr(occurred_at, 1, 7) = ?
+    WHERE strftime('%Y-%m', occurred_at, '+330 minutes') = ?
     ORDER BY occurred_at DESC, source_id DESC
   `).all<FinanceHistoryTransaction>(month));
 }

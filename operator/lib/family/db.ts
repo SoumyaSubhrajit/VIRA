@@ -166,7 +166,7 @@ type DocumentRow = {
   size_bytes: number;
   storage_kind: 'local' | 'blob';
   storage_path: string;
-  extracted_text: string;
+  extracted_text?: string;
   uploaded_at: string;
 };
 
@@ -249,7 +249,7 @@ function mapMonthly(row: MonthlyRow): FamilyMonthlyEntry {
 
 function num(v: unknown, fallback = 0): number {
   const parsed = Number(v);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed * 100) / 100 : fallback;
 }
 
 function cleanDate(v: unknown): string {
@@ -279,7 +279,10 @@ export async function listFamilyPolicies(): Promise<FamilyPolicy[]> {
   await ensureInitialized();
   const db = await getSchedulerDb();
   const policyRows = await db.prepare('SELECT * FROM family_policies ORDER BY updated_at DESC').all<PolicyRow>();
-  const docRows = await db.prepare('SELECT * FROM family_documents ORDER BY uploaded_at DESC').all<DocumentRow>();
+  const docRows = await db.prepare(`
+    SELECT id, policy_id, original_name, mime_type, size_bytes, storage_kind, storage_path, uploaded_at
+    FROM family_documents ORDER BY uploaded_at DESC
+  `).all<DocumentRow>();
   const docsByPolicy = new Map<string, FamilyDocument[]>();
   for (const doc of docRows) {
     if (!doc.policy_id) continue;
@@ -407,6 +410,13 @@ export async function markPolicyPremiumPaid(id: string, month?: string): Promise
 
   const targetMonth = month && /^\d{4}-\d{2}$/.test(month) ? month : currentIstMonth();
   const today = istTodayKey();
+  const alreadyRecorded = await db.prepare(
+    "SELECT 1 FROM family_monthly_entries WHERE policy_id = ? AND month = ? AND entry_type = 'premium' LIMIT 1"
+  ).get(row.id, targetMonth);
+  if (alreadyRecorded) {
+    const current = (await listFamilyPolicies()).find((policy) => policy.id === id);
+    if (current) return current;
+  }
   const nextDue = row.next_due_date
     ? addFrequencyToDate(row.next_due_date, row.premium_frequency)
     : '';
@@ -432,8 +442,22 @@ export async function markPolicyPremiumPaid(id: string, month?: string): Promise
 export async function deleteFamilyPolicy(id: string): Promise<void> {
   await ensureInitialized();
   const db = await getSchedulerDb();
-  await db.prepare('UPDATE family_documents SET policy_id = NULL WHERE policy_id = ?').run(id);
+  const docs = await db.prepare(
+    'SELECT storage_kind, storage_path FROM family_documents WHERE policy_id = ?'
+  ).all<{ storage_kind: 'local' | 'blob'; storage_path: string }>(id);
+  await db.prepare('DELETE FROM family_documents WHERE policy_id = ?').run(id);
   await db.prepare('DELETE FROM family_policies WHERE id = ?').run(id);
+  for (const doc of docs) {
+    if (doc.storage_kind === 'blob') {
+      const token = process.env.BLOB_READ_WRITE_TOKEN;
+      if (token) {
+        const { del } = await import('@vercel/blob');
+        await del(doc.storage_path, { token }).catch(() => null);
+      }
+    } else {
+      await fs.promises.unlink(doc.storage_path).catch(() => null);
+    }
+  }
 }
 
 export async function saveFamilyDocumentRecord(input: {

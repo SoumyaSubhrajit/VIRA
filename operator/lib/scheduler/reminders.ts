@@ -2,12 +2,14 @@ import { sendViraMail } from '@/lib/mail/deliver';
 import { adaptSubjectToMood } from '@/lib/mail/template';
 import { getViraMoodReport } from '@/lib/vira/mood';
 import {
+  claimDispatchSlot,
   getDayPlan,
   getPendingReminderTasks,
   getSchedulerSettings,
   getTasksForDate,
   markDayPlanHourlySent,
   markReminderSent,
+  releaseDispatchSlot,
 } from './db';
 import { formatTime12, renderMissionEmail } from './emailTemplate';
 import { PERSONALITY_BY_ID } from './personalities';
@@ -181,86 +183,25 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
   let focusCheckInsSent = 0;
 
   for (const task of tasks) {
-    const personality = PERSONALITY_BY_ID[task.personalityId];
-    const timeLabel = taskTimeLabel(task, settings.timezone);
-    const subject = adaptSubjectToMood(`VIRA · ${formatTime12(task.startTime)} — ${task.title}`, mood);
-    const directive = `${personality.identityStatement} You set this aside deliberately — protect the window and settle into a clean start.`;
-    const rendered = await renderMissionEmail({
-      kind: 'task',
-      eyebrow: `${personality.shortName}`,
-      headline: `Up at ${formatTime12(task.startTime)}: ${task.title}`,
-      objective: task.title,
-      timeLabel,
-      modeLabel: personality.shortName,
-      priorityLabel: `P${task.priority}`,
-      directive,
-      details: task.details || undefined,
-      mood,
-      scheduleLabel: `${task.reminderMinutes}m notice · ${settings.timezone}`,
-    });
-    const response = await sendViraMail({
-      to: recipientEmail,
-      subject,
-      html: rendered.html,
-      text: rendered.text,
-    });
-
-    if (!response.sent) {
-      failed += 1;
-      console.error('[scheduler/reminder] Send failed', { taskId: task.id, message: response.error });
-    } else {
-      sent += 1;
-      taskRemindersSent += 1;
-      await markReminderSent(task.id, now.toISOString());
-    }
-  }
-
-  if (checkInSlot && checkInReady) {
-    const progress = planProgress(planTasks, settings.timezone);
-    const allCompleted = progress.total > 0 && progress.completed === progress.total;
-    {
-      const focusTask = taskForCheckIn(planTasks, now);
-      const personality = focusTask ? PERSONALITY_BY_ID[focusTask.personalityId] : null;
-      const objective = allCompleted
-        ? 'Every locked priority for today is checked off.'
-        : focusTask?.title ?? 'Close out one remaining locked priority.';
-      const isCurrent = focusTask ? new Date(focusTask.scheduledAt).getTime() <= now.getTime() : false;
-      const subject = adaptSubjectToMood(
-        allCompleted
-          ? `VIRA · Day Complete (${progress.completed}/${progress.total})`
-          : `VIRA · ${formatTime12(checkInSlot.slotTime)} Check-In (${progress.percent}% complete)`,
-        mood,
-      );
-      const directive = allCompleted
-        ? 'Nicely done — every locked priority is complete. Step away from the screen, recharge guilt-free, and enjoy the evening.'
-        : focusTask && personality
-          ? `Checking in quietly: ${isCurrent ? 'your active window' : 'your next priority'} is below. ${personality.identityStatement}`
-          : 'Just a gentle nudge on the remaining open block — knock out one clear piece before deciding what comes next.';
+    const claimKey = `task:${task.id}`;
+    if (!await claimDispatchSlot(claimKey, now.toISOString())) continue;
+    try {
+      const personality = PERSONALITY_BY_ID[task.personalityId];
+      const timeLabel = taskTimeLabel(task, settings.timezone);
+      const subject = adaptSubjectToMood(`VIRA · ${formatTime12(task.startTime)} — ${task.title}`, mood);
+      const directive = `${personality.identityStatement} You set this aside deliberately — protect the window and settle into a clean start.`;
       const rendered = await renderMissionEmail({
-        kind: 'check-in',
-        eyebrow: 'Hourly Pulse',
-        headline: allCompleted ? 'Clean sweep. Today is wrapped.' : 'Quick check-in on the hour.',
-        objective,
-        timeLabel: focusTask
-          ? taskTimeLabel(focusTask, settings.timezone)
-          : `${formatTime12(checkInSlot.slotTime)} checkpoint`,
-        modeLabel: personality?.shortName ?? 'Builder',
-        priorityLabel: focusTask ? `P${focusTask.priority}` : 'Focus',
+        kind: 'task',
+        eyebrow: `${personality.shortName}`,
+        headline: `Up at ${formatTime12(task.startTime)}: ${task.title}`,
+        objective: task.title,
+        timeLabel,
+        modeLabel: personality.shortName,
+        priorityLabel: `P${task.priority}`,
         directive,
-        details: focusTask?.details || undefined,
-        progress,
+        details: task.details || undefined,
         mood,
-        questions: allCompleted
-          ? undefined
-          : [
-              'What actually moved forward in the last 60 minutes?',
-              'What is the single clean deliverable for the next hour?',
-              'Are you working on the main thing, or tidying the edges?',
-            ],
-        butlerNote: allCompleted
-          ? 'Rest is part of sustaining pace. Close the laptop gracefully tonight.'
-          : 'Small honest progress compounds faster than ambitious plans sitting untouched.',
-        scheduleLabel: `Locked plan ${checkInSlot.planDate} · every ${settings.checkInIntervalHours}h · ${settings.timezone}`,
+        scheduleLabel: `${task.reminderMinutes}m notice · ${settings.timezone}`,
       });
       const response = await sendViraMail({
         to: recipientEmail,
@@ -271,11 +212,89 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
 
       if (!response.sent) {
         failed += 1;
-        console.error('[scheduler/check-in] Send failed', { slot: checkInSlot.slotKey, message: response.error });
+        await releaseDispatchSlot(claimKey);
+        console.error('[scheduler/reminder] Send failed', { taskId: task.id, message: response.error });
       } else {
         sent += 1;
-        focusCheckInsSent += 1;
-        await markDayPlanHourlySent(checkInSlot.planDate, now.toISOString());
+        taskRemindersSent += 1;
+        await markReminderSent(task.id, now.toISOString());
+      }
+    } catch (error) {
+      failed += 1;
+      await releaseDispatchSlot(claimKey);
+      console.error('[scheduler/reminder] Render failed', { taskId: task.id, error });
+    }
+  }
+
+  if (checkInSlot && checkInReady) {
+    const claimKey = `checkin:${checkInSlot.planDate}:${checkInSlot.slotKey}`;
+    if (await claimDispatchSlot(claimKey, now.toISOString())) {
+      try {
+        const progress = planProgress(planTasks, settings.timezone);
+        const allCompleted = progress.total > 0 && progress.completed === progress.total;
+        const focusTask = taskForCheckIn(planTasks, now);
+        const personality = focusTask ? PERSONALITY_BY_ID[focusTask.personalityId] : null;
+        const objective = allCompleted
+          ? 'Every locked priority for today is checked off.'
+          : focusTask?.title ?? 'Close out one remaining locked priority.';
+        const isCurrent = focusTask ? new Date(focusTask.scheduledAt).getTime() <= now.getTime() : false;
+        const subject = adaptSubjectToMood(
+          allCompleted
+            ? `VIRA · Day Complete (${progress.completed}/${progress.total})`
+            : `VIRA · ${formatTime12(checkInSlot.slotTime)} Check-In (${progress.percent}% complete)`,
+          mood,
+        );
+        const directive = allCompleted
+          ? 'Nicely done — every locked priority is complete. Step away from the screen, recharge guilt-free, and enjoy the evening.'
+          : focusTask && personality
+            ? `Checking in quietly: ${isCurrent ? 'your active window' : 'your next priority'} is below. ${personality.identityStatement}`
+            : 'Just a gentle nudge on the remaining open block — knock out one clear piece before deciding what comes next.';
+        const rendered = await renderMissionEmail({
+          kind: 'check-in',
+          eyebrow: 'Hourly Pulse',
+          headline: allCompleted ? 'Clean sweep. Today is wrapped.' : 'Quick check-in on the hour.',
+          objective,
+          timeLabel: focusTask
+            ? taskTimeLabel(focusTask, settings.timezone)
+            : `${formatTime12(checkInSlot.slotTime)} checkpoint`,
+          modeLabel: personality?.shortName ?? 'Builder',
+          priorityLabel: focusTask ? `P${focusTask.priority}` : 'Focus',
+          directive,
+          details: focusTask?.details || undefined,
+          progress,
+          mood,
+          questions: allCompleted
+            ? undefined
+            : [
+                'What actually moved forward in the last 60 minutes?',
+                'What is the single clean deliverable for the next hour?',
+                'Are you working on the main thing, or tidying the edges?',
+              ],
+          butlerNote: allCompleted
+            ? 'Rest is part of sustaining pace. Close the laptop gracefully tonight.'
+            : 'Small honest progress compounds faster than ambitious plans sitting untouched.',
+          scheduleLabel: `Locked plan ${checkInSlot.planDate} · every ${settings.checkInIntervalHours}h · ${settings.timezone}`,
+        });
+        const response = await sendViraMail({
+          to: recipientEmail,
+          subject,
+          html: rendered.html,
+          text: rendered.text,
+        });
+
+        if (!response.sent) {
+          failed += 1;
+          await releaseDispatchSlot(claimKey);
+          console.error('[scheduler/check-in] Send failed', { slot: checkInSlot.slotKey, message: response.error });
+        } else {
+          sent += 1;
+          focusCheckInsSent += 1;
+          await markDayPlanHourlySent(checkInSlot.planDate, now.toISOString());
+        }
+      } catch (error) {
+        failed += 1;
+        await releaseDispatchSlot(claimKey);
+        console.error('[scheduler/check-in] Render failed', { slot: checkInSlot.slotKey, error });
       }
     }
   }

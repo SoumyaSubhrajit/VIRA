@@ -1,10 +1,8 @@
 name: VIRA Reminders Cron Dispatch
 
-# Runs every 10 minutes on GitHub Actions alongside Vercel daily cron & cron-job.org
-# so Gym OS, Scheduler Tasks, Morning Briefing, Finance, and Family Vault emails never miss.
+# Production runs a single external cron against /api/cron/tick every minute.
+# This workflow is kept only for manual recovery runs, not on a schedule.
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 concurrency:

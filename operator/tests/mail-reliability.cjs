@@ -135,6 +135,27 @@ async function main() {
   const taskDedup = await schedulerReminders.dispatchDueReminders(new Date(`${todayKey}T09:05:00+05:30`));
   assert.equal(taskDedup.sent, 0, 'Task reminder must not duplicate after send');
 
+  // 1b. Two overlapping ticks must send the same task reminder exactly once.
+  const concKey = nextFutureWeekday(2);
+  await schedulerDb.createTask({
+    title: 'Concurrent Reminder Task',
+    taskDate: concKey,
+    startTime: '11:00',
+    scheduledAt: new Date(`${concKey}T11:00:00+05:30`).toISOString(),
+    personalityId: 'builder',
+    priority: 1,
+    reminderMinutes: 0,
+    reminderChannel: 'both',
+  });
+  const beforeConcurrent = sentEmails.length;
+  const concurrentAt = new Date(`${concKey}T11:00:00+05:30`);
+  const [tickA, tickB] = await Promise.all([
+    schedulerReminders.dispatchDueReminders(concurrentAt),
+    schedulerReminders.dispatchDueReminders(concurrentAt),
+  ]);
+  assert.equal(tickA.sent + tickB.sent, 1, 'Overlapping ticks must not double-send a task reminder');
+  assert.equal(sentEmails.length - beforeConcurrent, 1, 'Only one reminder email may leave for a task');
+
   // 2. Gym OS catch-up, retry after failure, non-overlapping launch, exact no-duplicate
   const friKey = nextFutureWeekday(5); // Future Friday (Chest B)
   await gymDb.getGymOsSnapshot(friKey);

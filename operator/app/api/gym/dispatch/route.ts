@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
+import { bearerMatches } from '@/lib/security/safeEqual';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -8,7 +9,7 @@ function authorized(request: NextRequest): boolean {
   if (request.headers.get('x-vercel-cron') === '1') return true;
   const secret = process.env.SCHEDULER_SECRET || process.env.CRON_SECRET;
   if (!secret) return process.env.NODE_ENV !== 'production';
-  return request.headers.get('authorization') === `Bearer ${secret}`;
+  return bearerMatches(request.headers.get('authorization'), secret);
 }
 
 async function handleDispatch(request: NextRequest) {

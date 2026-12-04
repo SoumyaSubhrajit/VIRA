@@ -33,7 +33,13 @@ const reminders = require('../lib/gym/reminders.ts');
 const schedulerDb = require('../lib/scheduler/db.ts');
 
 async function main() {
-  const date = '2026-09-18';
+  const todayKey = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+  const base = new Date(`${todayKey}T12:00:00Z`);
+  const daysUntilFriday = (5 - base.getUTCDay() + 7) % 7 || 7;
+  base.setUTCDate(base.getUTCDate() + daysUntilFriday);
+  const date = base.toISOString().slice(0, 10);
   let snapshot = await gymDb.getGymOsSnapshot(date);
   assert.deepEqual(snapshot.reminders.schedule.map((item) => item.time), ['20:30', '20:55', '21:15', '21:45', '22:15', '22:30']);
   assert.equal(snapshot.todayTemplate.name, 'Chest B');
@@ -50,8 +56,8 @@ async function main() {
   assert.equal(snapshot.week[0].template.name, 'Chest A');
   assert.equal(snapshot.week[1].template.name, 'Legs');
 
-  const first = await reminders.dispatchGymReminders(new Date('2026-09-18T15:00:00.000Z'));
-  const duplicate = await reminders.dispatchGymReminders(new Date('2026-09-18T15:01:00.000Z'));
+  const first = await reminders.dispatchGymReminders(new Date(`${date}T15:00:00.000Z`));
+  const duplicate = await reminders.dispatchGymReminders(new Date(`${date}T15:01:00.000Z`));
   assert.equal(first.status, 'sent');
   assert.equal(first.slot, 'briefing');
   assert.equal(duplicate.status, 'already-attempted');
@@ -60,7 +66,7 @@ async function main() {
   const exercise = snapshot.todayTemplate.exercises[0];
   await gymDb.applyGymAction({ action: 'start_session', date, templateId: snapshot.todayTemplate.id, prePain: 2 });
   await gymDb.applyGymAction({ action: 'log_set', date, exerciseId: exercise.id, weightKg: 50, reps: 8, rir: 2, pain: 1, warmup: false });
-  const checkpoint = await reminders.dispatchGymReminders(new Date('2026-09-18T15:45:00.000Z'));
+  const checkpoint = await reminders.dispatchGymReminders(new Date(`${date}T15:45:00.000Z`));
   assert.equal(checkpoint.status, 'sent');
   assert.equal(checkpoint.slot, 'checkpoint-1');
   assert.equal(sends, 2);
@@ -73,7 +79,7 @@ async function main() {
   assert.equal(activity.totalReps, 8);
   assert(activity.level > 0);
 
-  const oneDayDate = '2026-09-19';
+  const oneDayDate = new Date(base.getTime() + 86_400_000).toISOString().slice(0, 10);
   await gymDb.applyGymAction({
     action: 'save_one_day_plan', date: oneDayDate, name: 'Back Width — One Day',
     focus: 'Lat width, rear delts, biceps, forearms and abs', trainingStartTime: '17:45', sessionMinutes: 90,
@@ -86,10 +92,11 @@ async function main() {
   assert.equal(oneDay.todayTemplate.name, 'Back Width — One Day');
   assert.equal(oneDay.profile.trainingStartTime, '17:45');
   assert.deepEqual(oneDay.reminders.schedule.map((item) => item.time), ['17:15', '17:40', '18:00', '18:30', '19:00', '19:15']);
-  assert.equal((await gymDb.getGymOsSnapshot('2026-09-20')).profile.trainingStartTime, '21:00');
+  const sundayDate = new Date(base.getTime() + 2 * 86_400_000).toISOString().slice(0, 10);
+  assert.equal((await gymDb.getGymOsSnapshot(sundayDate)).profile.trainingStartTime, '21:00');
 
   await store.saveGymReminderSettings({ enabled: false, recipientEmail: 'soumyasubhrajit@gmail.com' });
-  assert.equal((await reminders.dispatchGymReminders(new Date('2026-09-18T15:25:00.000Z'))).status, 'disabled');
+  assert.equal((await reminders.dispatchGymReminders(new Date(`${date}T15:25:00.000Z`))).status, 'disabled');
   console.log('PASS: six-stage IST schedule, Timed Agenda task, live-set checkpoint, delivery deduplication, and pause control.');
 }
 

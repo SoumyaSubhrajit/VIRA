@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
+import { bearerMatches } from '@/lib/security/safeEqual';
 
 export const runtime = 'nodejs';
 
@@ -11,7 +12,7 @@ function authorize(request: NextRequest): { ok: boolean; reason?: string } {
     }
     return { ok: true };
   }
-  return { ok: request.headers.get('authorization') === `Bearer ${secret}` };
+  return { ok: bearerMatches(request.headers.get('authorization'), secret) };
 }
 
 export async function POST(request: NextRequest) {

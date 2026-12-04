@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isAuthenticationConfigured, SESSION_COOKIE, verifySessionToken } from '@/lib/auth/session';
+import { bearerMatches } from '@/lib/security/safeEqual';
 import {
   composeDailyWhatsAppDigest,
   detectWhatsAppProvider,
@@ -14,7 +15,7 @@ export const dynamic = 'force-dynamic';
 async function isAuthorized(request: NextRequest): Promise<boolean> {
   if (request.headers.get('x-vercel-cron') === '1') return true;
   const secret = process.env.SCHEDULER_SECRET || process.env.CRON_SECRET;
-  if (secret && request.headers.get('authorization') === `Bearer ${secret}`) return true;
+  if (secret && bearerMatches(request.headers.get('authorization'), secret)) return true;
   if (isAuthenticationConfigured()) {
     const cookieVal = request.cookies.get(SESSION_COOKIE)?.value;
     if (await verifySessionToken(cookieVal)) return true;

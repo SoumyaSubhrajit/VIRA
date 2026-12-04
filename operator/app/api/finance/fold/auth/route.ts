@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { savePendingFoldAuth } from '@/lib/finance/foldAuthStore';
+import { resolveViraBaseUrl } from '@/lib/mail/deliver';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,11 +14,8 @@ function base64Url(buffer: Buffer): string {
 }
 
 function trustedOrigin(request: NextRequest): string {
-  const origin = request.nextUrl.origin;
-  if (process.env.NODE_ENV !== 'production') return origin;
-  const host = request.headers.get('host');
-  if (host) return `https://${host}`;
-  return origin;
+  if (process.env.NODE_ENV !== 'production') return request.nextUrl.origin;
+  return resolveViraBaseUrl();
 }
 
 export async function GET(request: NextRequest) {

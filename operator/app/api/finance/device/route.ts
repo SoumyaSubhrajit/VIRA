@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { saveFinanceTransaction } from '@/lib/finance/db';
+import { bearerMatches } from '@/lib/security/safeEqual';
 
 export const runtime = 'nodejs';
 
@@ -20,7 +21,7 @@ function reject(message: string, status = 400) {
 export async function POST(request: NextRequest) {
   const configuredToken = process.env.VIRA_DEVICE_TOKEN;
   if (!configuredToken || configuredToken.length < 24) return reject('Device capture is not configured on the server.', 503);
-  if (request.headers.get('authorization') !== `Bearer ${configuredToken}`) return reject('Unauthorized device.', 401);
+  if (!bearerMatches(request.headers.get('authorization'), configuredToken)) return reject('Unauthorized device.', 401);
   try {
     const body = await request.json() as DeviceTransaction;
     const packageName = typeof body.packageName === 'string' ? body.packageName.trim().slice(0, 160) : '';
@@ -44,6 +45,6 @@ export async function POST(request: NextRequest) {
 export async function GET(request: NextRequest) {
   const configuredToken = process.env.VIRA_DEVICE_TOKEN;
   if (!configuredToken || configuredToken.length < 24) return reject('Device capture is not configured on the server.', 503);
-  if (request.headers.get('authorization') !== `Bearer ${configuredToken}`) return reject('Unauthorized device.', 401);
+  if (!bearerMatches(request.headers.get('authorization'), configuredToken)) return reject('Unauthorized device.', 401);
   return NextResponse.json({ ok: true, service: 'finance-device', serverTime: new Date().toISOString() });
 }

@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { importGmailTransactions } from '@/lib/finance/gmailImport';
 import { importGmailStatementAttachments } from '@/lib/finance/gmailStatementImport';
+import { bearerMatches } from '@/lib/security/safeEqual';
 
 export const runtime = 'nodejs';
 
 export async function POST(request: NextRequest) {
   const secret = process.env.SCHEDULER_SECRET;
-  if (!secret || request.headers.get('authorization') !== `Bearer ${secret}`) {
+  if (!secret || !bearerMatches(request.headers.get('authorization'), secret)) {
     return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
   }
   try {

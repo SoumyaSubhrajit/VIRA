@@ -44,7 +44,7 @@ export async function syncFoldTransactions(limit = 100): Promise<FoldSyncResult>
 
     const saved = await saveFinanceTransaction({
       sourceId,
-      source: 'device', // treated as local account integration
+      source: 'fold',
       amount: Math.abs(tx.amount || tx.effective_amount || 0),
       direction,
       merchant,

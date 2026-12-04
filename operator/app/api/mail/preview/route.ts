@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { bearerMatches } from '@/lib/security/safeEqual';
 import { getCareerRoadmap } from '@/lib/careerRoadmap';
 import { getFinanceData } from '@/lib/financeData';
 import { getGymOsSnapshot } from '@/lib/gym/db';
@@ -307,7 +308,7 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const secret = process.env.SCHEDULER_SECRET || process.env.CRON_SECRET;
   const authHeader = request.headers.get('authorization');
-  if (process.env.NODE_ENV === 'production' && (!secret || authHeader !== `Bearer ${secret}`)) {
+  if (process.env.NODE_ENV === 'production' && (!secret || !bearerMatches(authHeader, secret))) {
     return NextResponse.json({ error: 'Unauthorized in production.' }, { status: 401 });
   }
 

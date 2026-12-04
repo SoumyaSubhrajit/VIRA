@@ -511,6 +511,32 @@ export async function markReminderSent(id: string, sentAt = new Date().toISOStri
     .run(sentAt, sentAt, id, userId);
 }
 
+async function ensureDispatchClaimTable(db: AsyncDatabase): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS scheduler_dispatch_claims (
+      claim_key TEXT PRIMARY KEY,
+      claimed_at TEXT NOT NULL
+    )
+  `);
+}
+
+/** Atomically claims a dispatch slot. Returns false when another tick already owns it. */
+export async function claimDispatchSlot(key: string, claimedAt = new Date().toISOString()): Promise<boolean> {
+  const db = await getSchedulerDb();
+  await ensureDispatchClaimTable(db);
+  const result = await db.prepare(
+    'INSERT OR IGNORE INTO scheduler_dispatch_claims (claim_key, claimed_at) VALUES (?, ?)'
+  ).run(key, claimedAt);
+  return result.changes > 0;
+}
+
+/** Releases a claim so a failed send can be retried on the next tick. */
+export async function releaseDispatchSlot(key: string): Promise<void> {
+  const db = await getSchedulerDb();
+  await ensureDispatchClaimTable(db);
+  await db.prepare('DELETE FROM scheduler_dispatch_claims WHERE claim_key = ?').run(key);
+}
+
 export async function markCheckInSent(sentAt = new Date().toISOString(), userId = DEFAULT_USER_ID): Promise<void> {
   await updateSchedulerSettings({ checkInLastSentAt: sentAt }, userId);
 }

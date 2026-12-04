@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "scheduler": "node --env-file=.env.local scheduler.js",
+    "test": "node tests/mail-reliability.cjs && node tests/finance-control.cjs && node tests/gym-reminders.cjs && node tests/audit-fixes.cjs",
     "test:gym-reminders": "node tests/gym-reminders.cjs"
   },
   "dependencies": {
@@ -23,7 +24,6 @@
     "ai": "^7.0.184",
     "better-sqlite3": "^12.11.1",
     "clsx": "^2.1.1",
-    "exceljs": "^4.4.0",
     "google-auth-library": "^11.0.2",
     "inngest": "^4.27.0",
     "jose": "^6.2.12",
