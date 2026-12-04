@@ -22,7 +22,7 @@ import type {
   SprintOutcome,
   SystemDesignStatus,
 } from '@/lib/planner/types';
-import { createTask, deleteTask, getTask, updateTask } from '@/lib/scheduler/db';
+import { createTask, deleteTask, getTask, setDayPlanLocked, updateTask } from '@/lib/scheduler/db';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -141,8 +141,9 @@ export async function POST(request: NextRequest) {
         personalityId: 'builder',
         priority: 1,
         reminderMinutes: 10,
-        reminderChannel: 'in_app',
+        reminderChannel: 'both',
       });
+      await setDayPlanLocked(date, true).catch(() => null);
       return NextResponse.json({ ok: true, task });
     }
 

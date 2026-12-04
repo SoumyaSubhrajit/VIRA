@@ -33,6 +33,18 @@ async function ensureTables(): Promise<void> {
   if (initialized) return initialized;
   initialized = (async () => {
     const db = await getSchedulerDb();
+    if (process.env.TURSO_DATABASE_URL) {
+      try {
+        await Promise.all([
+          db.prepare('SELECT 1 FROM fold_oauth_tokens LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM fold_oauth_pending LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM fold_response_cache LIMIT 1').get(),
+        ]);
+        return;
+      } catch {
+        // Missing schema — fall through to DDL
+      }
+    }
     await db.exec(`
       CREATE TABLE IF NOT EXISTS fold_oauth_tokens (
         user_id TEXT PRIMARY KEY,

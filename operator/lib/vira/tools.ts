@@ -288,7 +288,7 @@ export function buildViraCoreTools(): ToolSet {
           personalityId: 'builder',
           priority: 1,
           reminderMinutes: 10,
-          reminderChannel: 'in_app',
+          reminderChannel: 'both',
         });
         return { ok: true, id: task.id, title: task.title, date: taskDate, time: hhmm };
       },

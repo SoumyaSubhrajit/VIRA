@@ -220,7 +220,7 @@ async function buildMorningBriefBullets(snapshot: GymOsSnapshot): Promise<string
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
         },
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(6_000),
         body: JSON.stringify({
           model: process.env.OPENAI_FINANCE_MODEL || 'gpt-4o-mini',
           temperature: 0.35,

@@ -45,7 +45,22 @@ const MOCK: FinanceData = {
   source: 'mock',
 };
 
-export async function getFinanceData(_userId: string): Promise<FinanceData> {
+let cachedFinanceInflight: { at: number; promise: Promise<FinanceData> } | null = null;
+
+export async function getFinanceData(userId: string): Promise<FinanceData> {
+  const nowMs = Date.now();
+  if (cachedFinanceInflight && nowMs - cachedFinanceInflight.at < 15_000) {
+    return cachedFinanceInflight.promise;
+  }
+  const promise = loadFinanceData(userId).catch((err) => {
+    cachedFinanceInflight = null;
+    throw err;
+  });
+  cachedFinanceInflight = { at: nowMs, promise };
+  return promise;
+}
+
+async function loadFinanceData(_userId: string): Promise<FinanceData> {
   const now = new Date();
   const foldConnected = await isFoldConnected().catch(() => false);
 

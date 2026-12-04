@@ -25,6 +25,7 @@ jobs:
             exit 1
           fi
           curl -fsS --retry 2 --retry-delay 5 --max-time 55 \
+            -w "\nHTTP_STATUS:%{http_code} TIME:%{time_total}s\n" \
             -X POST https://vira-two-tau.vercel.app/api/cron/tick \
             -H "Authorization: Bearer ${SCHEDULER_SECRET}" \
             -H "Content-Type: application/json"

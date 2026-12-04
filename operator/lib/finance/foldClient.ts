@@ -152,6 +152,7 @@ async function doRefreshToken(params: {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!res.ok) {
@@ -300,6 +301,7 @@ async function sendFoldMcpRequest(token: string, toolName: string, args: Record<
       'Content-Type': 'application/json',
       'Accept': 'application/json, text/event-stream',
     },
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: Date.now(),

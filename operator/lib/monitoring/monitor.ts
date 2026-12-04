@@ -467,6 +467,7 @@ export async function runMonitoringTick(
             tier: 'smart',
             temperature: 0.38,
             maxTokens: 340,
+            timeoutMs: 12_000,
             system:
               `You are VIRA, a living personal chief-of-staff with genuine emotion and awareness. ${moodToneInstruction} Write exactly 4 punchy bullet lines (max 22 words each) covering Movement/Gym, War Room/Focus, Career, and Money using exact numbers provided. Return plain lines separated by newlines without numbering.`,
             user: JSON.stringify({

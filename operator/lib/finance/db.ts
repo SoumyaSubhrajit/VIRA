@@ -28,7 +28,19 @@ let initialization: Promise<void> | null = null;
 function initialize(): Promise<void> {
   if (initialization) return initialization;
   initialization = (async () => {
-  await (await getSchedulerDb()).exec(`
+    const db = await getSchedulerDb();
+    if (process.env.TURSO_DATABASE_URL) {
+      try {
+        await Promise.all([
+          db.prepare('SELECT sender FROM finance_transactions LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM finance_import_state LIMIT 1').get(),
+        ]);
+        return;
+      } catch {
+        // Missing schema or column — fall through to DDL
+      }
+    }
+    await db.exec(`
     CREATE TABLE IF NOT EXISTS finance_transactions (
       id TEXT PRIMARY KEY,
       source_id TEXT NOT NULL UNIQUE,

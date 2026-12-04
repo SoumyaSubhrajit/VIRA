@@ -400,7 +400,7 @@ Return STRICT JSON:
             personalityId: 'builder',
             priority: 1,
             reminderMinutes: 10,
-            reminderChannel: 'in_app',
+            reminderChannel: 'both',
           });
           executedActions.push(`Scheduled task: "${title}" (${taskDate} ${startTime})`);
         }

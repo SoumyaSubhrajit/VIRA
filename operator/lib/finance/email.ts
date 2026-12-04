@@ -3,7 +3,7 @@ import { composeDailyFinanceEmail } from '@/lib/mail/composers';
 import { sendViraMail } from '@/lib/mail/deliver';
 import { adaptSubjectToMood, renderViraEmail } from '@/lib/mail/template';
 import { getViraMoodReport } from '@/lib/vira/mood';
-import { getFinanceTransactionsForMonth, getFinanceMonthSummaries } from './db';
+import { getFinanceTransactionsForMonth } from './db';
 import { controlDb, dailyFinance, enrichTransactions } from './control';
 
 const STALE_SENDING_MS = 2 * 60_000;
@@ -18,7 +18,6 @@ function istMonthBounds(dayKey: string): { startOfMonth: string; endOfMonth: str
 }
 
 export async function dispatchFinanceEmail(now = new Date()) {
-  await getFinanceMonthSummaries();
   const daily = await dailyFinance(now);
   const time = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
