@@ -163,36 +163,81 @@ function phaseCopy(slot: GymReminderSlot, snapshot: GymOsSnapshot, nextExercise:
   };
 }
 
-async function previousSets(exerciseName: string, date: string): Promise<{ date: string; sets: GymSetLog[] } | null> {
-  const database = await getSchedulerDb();
-  const latest = await database.prepare(`
-    SELECT MAX(g.session_date) AS session_date
-    FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id
-    WHERE g.user_id='default-user' AND g.session_date<? AND lower(s.exercise_name)=lower(?) AND s.warmup=0
-  `).get(date, exerciseName) as { session_date: string | null };
-  if (!latest.session_date) return null;
-  const rows = await database.prepare(`
-    SELECT s.id,s.template_exercise_id,s.exercise_name,s.set_number,s.weight_kg,s.reps,s.rir,s.pain,s.warmup,s.notes,s.logged_at
-    FROM gym_set_logs s JOIN gym_sessions g ON g.id=s.session_id
-    WHERE g.user_id='default-user' AND g.session_date=? AND lower(s.exercise_name)=lower(?) AND s.warmup=0
-    ORDER BY s.set_number
-  `).all(latest.session_date, exerciseName) as Array<Record<string, unknown>>;
-  return {
-    date: latest.session_date,
-    sets: rows.map((row) => ({
-      id: String(row.id), exerciseId: row.template_exercise_id ? String(row.template_exercise_id) : null,
-      exerciseName: String(row.exercise_name), setNumber: Number(row.set_number), weightKg: Number(row.weight_kg), reps: Number(row.reps),
-      rir: Number(row.rir), pain: Number(row.pain), warmup: Boolean(row.warmup), notes: String(row.notes ?? ''), loggedAt: String(row.logged_at),
-      volumeKg: Number(row.weight_kg) * Number(row.reps), estimatedOneRepMax: Number(row.weight_kg) * (1 + Number(row.reps) / 30),
-    })),
-  };
-}
+async function batchPerformancesFor(
+  snapshot: GymOsSnapshot,
+): Promise<Map<string, { label: string; sets: GymSetLog[] }>> {
+  const result = new Map<string, { label: string; sets: GymSetLog[] }>();
+  const missingNames: string[] = [];
 
-async function performanceFor(snapshot: GymOsSnapshot, exerciseName: string): Promise<{ label: string; sets: GymSetLog[] } | null> {
-  const current = snapshot.todaySession?.sets.filter((set) => !set.warmup && set.exerciseName.toLowerCase() === exerciseName.toLowerCase()) ?? [];
-  if (current.length) return { label: 'Tonight', sets: current };
-  const previous = await previousSets(exerciseName, snapshot.date);
-  return previous ? { label: `Last · ${previous.date}`, sets: previous.sets } : null;
+  for (const exercise of snapshot.todayTemplate.exercises) {
+    const key = exercise.name.toLowerCase();
+    const current =
+      snapshot.todaySession?.sets.filter(
+        (set) => !set.warmup && set.exerciseName.toLowerCase() === key,
+      ) ?? [];
+    if (current.length) {
+      result.set(key, { label: 'Tonight', sets: current });
+    } else if (!missingNames.includes(key)) {
+      missingNames.push(key);
+    }
+  }
+
+  if (missingNames.length === 0) return result;
+
+  const database = await getSchedulerDb();
+  const placeholders = missingNames.map(() => '?').join(',');
+  const rows = (await database
+    .prepare(
+      `SELECT s.id, s.template_exercise_id, s.exercise_name, s.set_number, s.weight_kg, s.reps,
+              s.rir, s.pain, s.warmup, s.notes, s.logged_at, g.session_date,
+              lower(s.exercise_name) AS norm_name
+       FROM gym_set_logs s
+       JOIN gym_sessions g ON g.id = s.session_id
+       WHERE g.user_id = 'default-user'
+         AND g.session_date < ?
+         AND lower(s.exercise_name) IN (${placeholders})
+         AND s.warmup = 0
+       ORDER BY norm_name, g.session_date DESC, s.set_number ASC`,
+    )
+    .all(snapshot.date, ...missingNames)) as Array<Record<string, unknown>>;
+
+  const latestDateByName = new Map<string, string>();
+  const setsByName = new Map<string, GymSetLog[]>();
+  for (const row of rows) {
+    const norm = String(row.norm_name);
+    const sessionDate = String(row.session_date);
+    const latest = latestDateByName.get(norm);
+    if (!latest) {
+      latestDateByName.set(norm, sessionDate);
+      setsByName.set(norm, []);
+    } else if (sessionDate !== latest) {
+      continue;
+    }
+    setsByName.get(norm)!.push({
+      id: String(row.id),
+      exerciseId: row.template_exercise_id ? String(row.template_exercise_id) : null,
+      exerciseName: String(row.exercise_name),
+      setNumber: Number(row.set_number),
+      weightKg: Number(row.weight_kg),
+      reps: Number(row.reps),
+      rir: Number(row.rir),
+      pain: Number(row.pain),
+      warmup: Boolean(row.warmup),
+      notes: String(row.notes ?? ''),
+      loggedAt: String(row.logged_at),
+      volumeKg: Number(row.weight_kg) * Number(row.reps),
+      estimatedOneRepMax: Number(row.weight_kg) * (1 + Number(row.reps) / 30),
+    });
+  }
+
+  for (const [norm, dateLabel] of latestDateByName.entries()) {
+    const sets = setsByName.get(norm);
+    if (sets?.length) {
+      result.set(norm, { label: `Last · ${dateLabel}`, sets });
+    }
+  }
+
+  return result;
 }
 
 async function buildMorningBriefBullets(snapshot: GymOsSnapshot): Promise<string[]> {
@@ -291,10 +336,7 @@ export async function buildGymEmailPayload(
   const percent = total ? Math.min(100, Math.round((completed / total) * 100)) : 100;
   const muscles = Array.from(new Set(snapshot.todayTemplate.exercises.map((exercise) => exercise.muscleGroup))).join(' · ');
 
-  const performances = new Map(await Promise.all(snapshot.todayTemplate.exercises.map(async (exercise) => [
-    exercise.name.toLowerCase(),
-    await performanceFor(snapshot, exercise.name),
-  ] as const)));
+  const performances = await batchPerformancesFor(snapshot);
 
   const exerciseRows: ViraMailRowItem[] = snapshot.todayTemplate.exercises.map((exercise, index) => {
     const performance = performances.get(exercise.name.toLowerCase());
@@ -368,8 +410,13 @@ export async function buildGymEmailPayload(
   return { subject: adaptSubjectToMood(copy.subject, mood), emailInput };
 }
 
-async function emailContent(slot: GymReminderSlot, snapshot: GymOsSnapshot): Promise<{ subject: string; html: string; text: string }> {
-  const { subject, emailInput } = await buildGymEmailPayload(slot, snapshot);
+async function emailContent(
+  slot: GymReminderSlot,
+  snapshot: GymOsSnapshot,
+  now = new Date(),
+  forcedMood?: ViraMoodReport | null,
+): Promise<{ subject: string; html: string; text: string }> {
+  const { subject, emailInput } = await buildGymEmailPayload(slot, snapshot, now, forcedMood);
   const rendered = await renderViraEmail(emailInput);
   return { subject, html: rendered.html, text: rendered.text };
 }
@@ -411,14 +458,19 @@ export async function dispatchGymReminders(now = new Date()) {
   let primarySlot: GymReminderSlot | undefined;
   let lastProvider: 'gmail' | 'resend' | null = null;
   let lastError: string | undefined;
+  let mood: ViraMoodReport | null | undefined;
   const sentSlots: GymReminderSlot[] = [];
 
   for (const item of due) {
     const claimed = await claimGymReminder({ workoutDate, slot: item.slot, scheduledTime: item.time, now });
     if (!claimed) continue;
 
+    if (mood === undefined) {
+      mood = await getViraMoodReport({ generateRewards: due.some((d) => d.slot === 'briefing'), now }).catch(() => null);
+    }
+
     primarySlot ??= item.slot;
-    const content = await emailContent(item.slot, snapshot);
+    const content = await emailContent(item.slot, snapshot, now, mood);
     const result = await deliver({ to: settings.recipientEmail, ...content });
     await completeGymReminder({
       workoutDate,

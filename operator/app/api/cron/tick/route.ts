@@ -29,10 +29,7 @@ async function timed<T>(fn: () => Promise<T>): Promise<{ value: T; ms: number }>
   return { value, ms: Date.now() - start };
 }
 
-async function handleTick(request: NextRequest) {
-  if (!authorized(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-  const startedAt = Date.now();
+async function executeFullTick(startedAt: number) {
   const names = ['scheduler', 'gym', 'finance', 'family', 'whatsapp', 'notion', 'monitoring'] as const;
   const settled = await Promise.allSettled([
     timed(() => dispatchDueReminders()),
@@ -44,10 +41,6 @@ async function handleTick(request: NextRequest) {
     timed(() => runMonitoringTick(new Date(), { includeBackgroundIntel: false })),
   ]);
 
-  after(async () => {
-    await runBackgroundIntelSweep().catch(() => null);
-  });
-
   const results = Object.fromEntries(settled.map((result, index) => [
     names[index],
     result.status === 'fulfilled'
@@ -55,9 +48,32 @@ async function handleTick(request: NextRequest) {
       : { ok: false, error: result.reason instanceof Error ? result.reason.message : String(result.reason) },
   ]));
   const failed = settled.filter((result) => result.status === 'rejected').length;
+  return { ok: failed === 0, failed, durationMs: Date.now() - startedAt, results };
+}
+
+async function handleTick(request: NextRequest) {
+  if (!authorized(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+
+  const startedAt = Date.now();
+  const asyncParam = request.nextUrl.searchParams.get('background');
+  const asyncHeader = request.headers.get('x-cron-async');
+  if (asyncParam === '1' || asyncHeader === '1') {
+    after(async () => {
+      await executeFullTick(startedAt).catch(() => null);
+      await runBackgroundIntelSweep().catch(() => null);
+    });
+    return NextResponse.json({ ok: true, accepted: true, queuedAt: new Date(startedAt).toISOString() }, { status: 202 });
+  }
+
+  const summary = await executeFullTick(startedAt);
+  after(async () => {
+    await runBackgroundIntelSweep().catch(() => null);
+  });
+
+  const failed = summary.failed;
   return NextResponse.json(
-    { ok: failed === 0, failed, durationMs: Date.now() - startedAt, results },
-    { status: failed === settled.length ? 500 : 200 },
+    summary,
+    { status: failed === 7 ? 500 : 200 },
   );
 }
 

@@ -62,7 +62,10 @@ export async function dailyFinance(now=new Date()) {
   const db=await controlDb();
   const start=new Date(`${day}T00:00:00+05:30`).toISOString();
   const end=new Date(new Date(start).getTime()+86400000).toISOString();
-  const row=await db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END),0) AS spent FROM finance_transactions WHERE occurred_at>=? AND occurred_at<?").get<{count:number;spent:number}>(start,end) as {count:number;spent:number};
-  const latest=(await db.prepare('SELECT MAX(occurred_at) AS latest FROM finance_transactions').get<{latest:string|null}>() as {latest:string|null}).latest;
-  return {day,...row,latest,...await financePreferences()};
+  const [row, latestRow, prefs] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END),0) AS spent FROM finance_transactions WHERE occurred_at>=? AND occurred_at<?").get<{count:number;spent:number}>(start,end) as Promise<{count:number;spent:number}>,
+    db.prepare('SELECT MAX(occurred_at) AS latest FROM finance_transactions').get<{latest:string|null}>() as Promise<{latest:string|null}>,
+    financePreferences(),
+  ]);
+  return {day,...row,latest:latestRow.latest,...prefs};
 }
