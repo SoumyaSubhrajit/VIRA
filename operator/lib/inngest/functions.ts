@@ -1,7 +1,42 @@
 import { dispatchFamilyReminders } from '@/lib/family/reminders';
+import { dispatchFinanceEmail } from '@/lib/finance/email';
+import { dispatchGymReminders } from '@/lib/gym/reminders';
+import { runMonitoringTick } from '@/lib/monitoring/monitor';
 import { runSecondBrainAnalysis } from '@/lib/planner/ai';
+import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 import { refreshMarketIntel } from '@/lib/vira/market';
+import { dispatchScheduledWhatsAppBriefings } from '@/lib/whatsapp/notify';
 import { inngest } from './client';
+
+export const viraUnifiedTickJob = inngest.createFunction(
+  {
+    id: 'vira-unified-cron-tick',
+    triggers: [
+      { event: 'vira/cron.tick' },
+      { cron: 'TZ=Asia/Kolkata */5 * * * *' },
+    ],
+  },
+  async ({ step }) => {
+    return await step.run('dispatch-all-vira-queues', async () => {
+      const settled = await Promise.allSettled([
+        dispatchDueReminders(),
+        dispatchGymReminders(),
+        dispatchFinanceEmail(),
+        dispatchFamilyReminders(),
+        dispatchScheduledWhatsAppBriefings(),
+        runMonitoringTick(new Date(), { includeBackgroundIntel: false }),
+      ]);
+      return {
+        ok: settled.every((r) => r.status === 'fulfilled'),
+        results: settled.map((r) =>
+          r.status === 'fulfilled'
+            ? r.value
+            : { error: r.reason instanceof Error ? r.reason.message : String(r.reason) },
+        ),
+      };
+    });
+  },
+);
 
 export const viraMarketScanJob = inngest.createFunction(
   {
@@ -60,6 +95,7 @@ export const viraFamilyReminderJob = inngest.createFunction(
 );
 
 export const viraInngestFunctions = [
+  viraUnifiedTickJob,
   viraMarketScanJob,
   viraMorningTruthAuditJob,
   viraFamilyReminderJob,

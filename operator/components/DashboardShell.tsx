@@ -128,6 +128,28 @@ export default function DashboardShell() {
         if (json.monitoring.mood?.state) {
           document.documentElement.dataset.viraMood = json.monitoring.mood.state;
         }
+        const tickMs = json.monitoring.lastTickAt ? Date.parse(json.monitoring.lastTickAt) : 0;
+        const isStale = !tickMs || !Number.isFinite(tickMs) || Date.now() - tickMs > 25 * 60_000;
+        if (isStale && typeof window !== 'undefined') {
+          try {
+            const lastAuto = Number(window.localStorage.getItem('vira-auto-tick-at') || '0');
+            if (Date.now() - lastAuto > 10 * 60_000) {
+              window.localStorage.setItem('vira-auto-tick-at', String(Date.now()));
+              void fetch('/api/monitoring', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'run_tick_now' }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((resJson: { snapshot?: MonitoringSnapshot } | null) => {
+                  if (resJson?.snapshot) setMonitoring(resJson.snapshot);
+                })
+                .catch(() => null);
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
       }
       const now = Date.now();
       const dismissed = getDismissed();
@@ -717,7 +739,7 @@ export default function DashboardShell() {
                   Background Mail Cron Idle · Last Tick {cronAgeLabel}
                 </div>
                 <div style={{ color: 'var(--text-primary)' }}>
-                  Automatic Gym, Task, Finance, and Briefing emails pause unless `/api/cron/tick` is triggered on schedule.
+                  No external 5-min pinger is hitting `/api/cron/tick` (Vercel Hobby runs only 1x/day at ~07:30 IST). Point cron-job.org (`Authorization: Bearer &lt;SCHEDULER_SECRET&gt;`) or connect Inngest for 5-min emails.
                 </div>
               </div>
               <button
