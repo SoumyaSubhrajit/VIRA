@@ -1,11 +1,16 @@
 import crypto from 'crypto';
-import { getSchedulerDb, getTasksForDate } from '@/lib/scheduler/db';
+import { createTask, deleteTasksForDateBySource, getSchedulerDb, getTasksForDate, setDayPlanLocked } from '@/lib/scheduler/db';
 import { SYSTEM_DESIGN_SEED, USER_DAILY_CLOCK, YC_DOMAIN_RADAR } from './curriculum';
 import { computeLifePulse } from './pulse';
 import type {
   BrainVerdictStatus,
+  GoalStatus,
   JobApplication,
   JobApplicationStatus,
+  KeyResultMetricType,
+  KeyResultStatus,
+  PlannerGoal,
+  PlannerKeyResult,
   SecondBrainReport,
   SprintOutcome,
   StartupIdea,
@@ -55,6 +60,7 @@ async function initializationPromise(): Promise<void> {
         db.prepare('SELECT block1_proof FROM war_room_days LIMIT 1').get(),
         db.prepare('SELECT 1 FROM system_design_topics LIMIT 1').get(),
         db.prepare('SELECT 1 FROM war_room_brain_logs LIMIT 1').get(),
+        db.prepare('SELECT 1 FROM planner_goals LIMIT 1').get(),
       ]);
       return;
     } catch {
@@ -129,6 +135,37 @@ async function initializationPromise(): Promise<void> {
       non_negotiables_json TEXT NOT NULL DEFAULT '[]',
       pattern_alert TEXT NOT NULL DEFAULT '',
       generated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS planner_goals (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      why TEXT NOT NULL DEFAULT '',
+      deadline TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 2,
+      success_metric TEXT NOT NULL DEFAULT '',
+      target_value REAL NOT NULL DEFAULT 100,
+      current_value REAL NOT NULL DEFAULT 0,
+      confidence REAL NOT NULL DEFAULT 0.6,
+      status TEXT NOT NULL DEFAULT 'active',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS planner_key_results (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL REFERENCES planner_goals(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      metric_type TEXT NOT NULL DEFAULT 'count',
+      unit TEXT NOT NULL DEFAULT '',
+      baseline REAL NOT NULL DEFAULT 0,
+      target REAL NOT NULL DEFAULT 1,
+      current REAL NOT NULL DEFAULT 0,
+      estimated_minutes INTEGER NOT NULL DEFAULT 60,
+      energy TEXT NOT NULL DEFAULT 'medium',
+      task_template TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
     );
   `);
 
@@ -228,6 +265,37 @@ type IdeaRow = {
   created_at: string;
 };
 
+type GoalRow = {
+  id: string;
+  title: string;
+  why: string;
+  deadline: string;
+  priority: 1 | 2 | 3;
+  success_metric: string;
+  target_value: number;
+  current_value: number;
+  confidence: number;
+  status: GoalStatus;
+  updated_at: string;
+};
+
+type KeyResultRow = {
+  id: string;
+  goal_id: string;
+  title: string;
+  metric_type: KeyResultMetricType;
+  unit: string;
+  baseline: number;
+  target: number;
+  current: number;
+  estimated_minutes: number;
+  energy: PlannerKeyResult['energy'];
+  task_template: string;
+  status: KeyResultStatus;
+  sort_order: number;
+  updated_at: string;
+};
+
 function mapDay(row: DayRow): WarRoomDay {
   return {
     date: row.date,
@@ -316,6 +384,357 @@ function mapIdea(row: IdeaRow): StartupIdea {
     status: row.status,
     createdAt: row.created_at,
   };
+}
+
+function mapKeyResult(row: KeyResultRow): PlannerKeyResult {
+  return {
+    id: row.id,
+    goalId: row.goal_id,
+    title: row.title,
+    metricType: row.metric_type,
+    unit: row.unit,
+    baseline: Number(row.baseline ?? 0),
+    target: Number(row.target ?? 0),
+    current: Number(row.current ?? 0),
+    estimatedMinutes: Math.max(15, Number(row.estimated_minutes ?? 60)),
+    energy: row.energy ?? 'medium',
+    taskTemplate: row.task_template ?? '',
+    status: row.status,
+    sortOrder: Number(row.sort_order ?? 1),
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapGoal(row: GoalRow, keyResults: PlannerKeyResult[]): PlannerGoal {
+  return {
+    id: row.id,
+    title: row.title,
+    why: row.why,
+    deadline: row.deadline,
+    priority: row.priority,
+    successMetric: row.success_metric,
+    targetValue: Number(row.target_value ?? 100),
+    currentValue: Number(row.current_value ?? 0),
+    confidence: Number(row.confidence ?? 0.6),
+    status: row.status,
+    keyResults,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function listPlannerGoals(): Promise<PlannerGoal[]> {
+  await ensureInitialized();
+  const db = await getSchedulerDb();
+  const [goals, keyResults] = await Promise.all([
+    db.prepare('SELECT * FROM planner_goals ORDER BY status ASC, priority ASC, deadline ASC, updated_at DESC').all<GoalRow>(),
+    db.prepare('SELECT * FROM planner_key_results ORDER BY goal_id ASC, sort_order ASC, updated_at DESC').all<KeyResultRow>(),
+  ]);
+  const byGoal = new Map<string, PlannerKeyResult[]>();
+  for (const row of keyResults) {
+    const list = byGoal.get(row.goal_id) ?? [];
+    list.push(mapKeyResult(row));
+    byGoal.set(row.goal_id, list);
+  }
+  return goals.map((goal) => mapGoal(goal, byGoal.get(goal.id) ?? []));
+}
+
+export async function createPlannerGoal(input: {
+  title: string;
+  why?: string;
+  deadline: string;
+  priority?: 1 | 2 | 3;
+  successMetric?: string;
+  targetValue?: number;
+  currentValue?: number;
+  confidence?: number;
+}): Promise<PlannerGoal> {
+  await ensureInitialized();
+  const active = (await listPlannerGoals()).filter((goal) => goal.status === 'active');
+  if (active.length >= 3) throw new Error('Keep only 3 active goals at once. Pause or complete one first.');
+  const db = await getSchedulerDb();
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await db.prepare(`
+    INSERT INTO planner_goals (
+      id, title, why, deadline, priority, success_metric, target_value, current_value, confidence, status, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+  `).run(
+    id,
+    input.title.trim(),
+    input.why?.trim() ?? '',
+    input.deadline,
+    input.priority ?? 2,
+    input.successMetric?.trim() ?? '',
+    Number.isFinite(input.targetValue) ? input.targetValue : 100,
+    Number.isFinite(input.currentValue) ? input.currentValue : 0,
+    Math.max(0.05, Math.min(1, input.confidence ?? 0.6)),
+    now,
+  );
+  const created = (await listPlannerGoals()).find((goal) => goal.id === id);
+  if (!created) throw new Error('Failed to create goal.');
+  return created;
+}
+
+export async function updatePlannerGoal(id: string, patch: Partial<{
+  title: string;
+  why: string;
+  deadline: string;
+  priority: 1 | 2 | 3;
+  successMetric: string;
+  targetValue: number;
+  currentValue: number;
+  confidence: number;
+  status: GoalStatus;
+}>): Promise<PlannerGoal> {
+  await ensureInitialized();
+  const existing = (await listPlannerGoals()).find((goal) => goal.id === id);
+  if (!existing) throw new Error('Goal not found.');
+  if (patch.status === 'active' && existing.status !== 'active') {
+    const activeOthers = (await listPlannerGoals()).filter((goal) => goal.status === 'active' && goal.id !== id);
+    if (activeOthers.length >= 3) throw new Error('Only 3 goals can stay active. Pause one first.');
+  }
+  const db = await getSchedulerDb();
+  const updates: string[] = [];
+  const values: unknown[] = [];
+  const map: Record<string, string> = {
+    title: 'title',
+    why: 'why',
+    deadline: 'deadline',
+    priority: 'priority',
+    successMetric: 'success_metric',
+    targetValue: 'target_value',
+    currentValue: 'current_value',
+    confidence: 'confidence',
+    status: 'status',
+  };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined || !(key in map)) continue;
+    updates.push(`${map[key]} = ?`);
+    if (key === 'confidence') {
+      values.push(Math.max(0.05, Math.min(1, Number(value))));
+      continue;
+    }
+    values.push(typeof value === 'string' ? value.trim() : value);
+  }
+  updates.push('updated_at = ?');
+  values.push(new Date().toISOString(), id);
+  await db.prepare(`UPDATE planner_goals SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+  const updated = (await listPlannerGoals()).find((goal) => goal.id === id);
+  if (!updated) throw new Error('Goal not found after update.');
+  return updated;
+}
+
+export async function deletePlannerGoal(id: string): Promise<void> {
+  await ensureInitialized();
+  const db = await getSchedulerDb();
+  await db.prepare('DELETE FROM planner_key_results WHERE goal_id = ?').run(id);
+  await db.prepare('DELETE FROM planner_goals WHERE id = ?').run(id);
+}
+
+export async function createPlannerKeyResult(input: {
+  goalId: string;
+  title: string;
+  metricType?: KeyResultMetricType;
+  unit?: string;
+  baseline?: number;
+  target?: number;
+  current?: number;
+  estimatedMinutes?: number;
+  energy?: PlannerKeyResult['energy'];
+  taskTemplate?: string;
+}): Promise<PlannerKeyResult> {
+  await ensureInitialized();
+  const db = await getSchedulerDb();
+  const parent = (await listPlannerGoals()).find((goal) => goal.id === input.goalId);
+  if (!parent) throw new Error('Goal not found.');
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const nextOrder = (parent.keyResults.at(-1)?.sortOrder ?? 0) + 1;
+  await db.prepare(`
+    INSERT INTO planner_key_results (
+      id, goal_id, title, metric_type, unit, baseline, target, current, estimated_minutes, energy, task_template, status, sort_order, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+  `).run(
+    id,
+    input.goalId,
+    input.title.trim(),
+    input.metricType ?? 'count',
+    input.unit?.trim() ?? '',
+    Number.isFinite(input.baseline) ? input.baseline : 0,
+    Number.isFinite(input.target) ? input.target : 1,
+    Number.isFinite(input.current) ? input.current : 0,
+    Math.max(15, Math.min(180, Math.round(input.estimatedMinutes ?? 60))),
+    input.energy ?? 'medium',
+    input.taskTemplate?.trim() || input.title.trim(),
+    nextOrder,
+    now,
+  );
+  const goal = (await listPlannerGoals()).find((item) => item.id === input.goalId);
+  const created = goal?.keyResults.find((item) => item.id === id);
+  if (!created) throw new Error('Failed to create key result.');
+  return created;
+}
+
+export async function updatePlannerKeyResult(id: string, patch: Partial<{
+  title: string;
+  metricType: KeyResultMetricType;
+  unit: string;
+  baseline: number;
+  target: number;
+  current: number;
+  estimatedMinutes: number;
+  energy: PlannerKeyResult['energy'];
+  taskTemplate: string;
+  status: KeyResultStatus;
+}>): Promise<PlannerKeyResult> {
+  await ensureInitialized();
+  const goals = await listPlannerGoals();
+  const existing = goals.flatMap((goal) => goal.keyResults).find((item) => item.id === id);
+  if (!existing) throw new Error('Key result not found.');
+  const db = await getSchedulerDb();
+  const updates: string[] = [];
+  const values: unknown[] = [];
+  const map: Record<string, string> = {
+    title: 'title',
+    metricType: 'metric_type',
+    unit: 'unit',
+    baseline: 'baseline',
+    target: 'target',
+    current: 'current',
+    estimatedMinutes: 'estimated_minutes',
+    energy: 'energy',
+    taskTemplate: 'task_template',
+    status: 'status',
+  };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined || !(key in map)) continue;
+    updates.push(`${map[key]} = ?`);
+    if (key === 'estimatedMinutes') {
+      values.push(Math.max(15, Math.min(180, Math.round(Number(value)))));
+      continue;
+    }
+    values.push(typeof value === 'string' ? value.trim() : value);
+  }
+  updates.push('updated_at = ?');
+  values.push(new Date().toISOString(), id);
+  await db.prepare(`UPDATE planner_key_results SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+  const updated = (await listPlannerGoals()).flatMap((goal) => goal.keyResults).find((item) => item.id === id);
+  if (!updated) throw new Error('Key result not found after update.');
+  return updated;
+}
+
+export async function deletePlannerKeyResult(id: string): Promise<void> {
+  await ensureInitialized();
+  await (await getSchedulerDb()).prepare('DELETE FROM planner_key_results WHERE id = ?').run(id);
+}
+
+function scoreKeyResult(goal: PlannerGoal, kr: PlannerKeyResult, today: string): number {
+  if (goal.status !== 'active' || kr.status !== 'active') return -Infinity;
+  const progressRatio = kr.target === kr.baseline ? 1 : (kr.current - kr.baseline) / (kr.target - kr.baseline);
+  const remainingRatio = 1 - Math.max(0, Math.min(1, progressRatio));
+  const deadlineDays = Math.max(0, Math.ceil((new Date(`${goal.deadline}T00:00:00Z`).getTime() - new Date(`${today}T00:00:00Z`).getTime()) / 86400000));
+  const urgency = deadlineDays <= 0 ? 3 : deadlineDays <= 7 ? 2 : deadlineDays <= 21 ? 1 : 0;
+  const goalWeight = goal.priority === 1 ? 3 : goal.priority === 2 ? 2 : 1;
+  const energyPenalty = kr.energy === 'high' ? 0.15 : kr.energy === 'low' ? 0.05 : 0;
+  return goalWeight * 10 + urgency * 6 + remainingRatio * 8 + goal.confidence * 3 - energyPenalty;
+}
+
+export async function autoSchedulePlannerGoals(date = istTodayKey()): Promise<{ tasksCreated: number }> {
+  await ensureInitialized();
+  const goals = await listPlannerGoals();
+  const activeGoals = goals.filter((goal) => goal.status === 'active').slice(0, 3);
+  if (activeGoals.length === 0) throw new Error('Create at least one active goal first.');
+
+  const candidates = activeGoals
+    .flatMap((goal) => goal.keyResults.map((kr) => ({ goal, kr, score: scoreKeyResult(goal, kr, date) })))
+    .filter((item) => Number.isFinite(item.score))
+    .sort((a, b) => b.score - a.score);
+  if (candidates.length === 0) throw new Error('Add at least one active key result to an active goal first.');
+
+  // First promise: every active goal gets one slot. Then fill any spare slots by score.
+  const chosen: typeof candidates = [];
+  const coveredGoalIds = new Set<string>();
+  for (const item of candidates) {
+    if (chosen.length >= 3) break;
+    if (coveredGoalIds.has(item.goal.id)) continue;
+    chosen.push(item);
+    coveredGoalIds.add(item.goal.id);
+  }
+  if (chosen.length < 3) {
+    const chosenKrIds = new Set(chosen.map((item) => item.kr.id));
+    for (const item of candidates) {
+      if (chosen.length >= 3) break;
+      if (chosenKrIds.has(item.kr.id)) continue;
+      chosen.push(item);
+      chosenKrIds.add(item.kr.id);
+    }
+  }
+  const slots = [
+    { startTime: '21:45', minutes: 60 },
+    { startTime: '22:45', minutes: 60 },
+    { startTime: '23:45', minutes: 30 },
+  ];
+
+  await deleteTasksForDateBySource(date, 'auto_goal');
+  for (let i = 0; i < chosen.length; i += 1) {
+    const item = chosen[i];
+    const slot = slots[i];
+    const duration = Math.min(slot.minutes, Math.max(15, item.kr.estimatedMinutes || slot.minutes));
+    const scheduledAt = new Date(`${date}T${slot.startTime}:00+05:30`);
+    const end = new Date(scheduledAt.getTime() + duration * 60_000);
+    const [slotHour, slotMinute] = slot.startTime.split(':').map(Number);
+    const endMinutes = slotHour * 60 + slotMinute + duration;
+    const endTime = `${String(Math.floor(endMinutes / 60) % 24).padStart(2, '0')}:${String(endMinutes % 60).padStart(2, '0')}`;
+    const taskTitle = item.kr.taskTemplate?.trim() || `${item.goal.title}: ${item.kr.title}`;
+    const details = `Goal: ${item.goal.title}\nKR: ${item.kr.title}\nWhy: ${item.goal.why || item.goal.successMetric || 'Moves the active quarter goal forward.'}`;
+    await createTask({
+      title: taskTitle.slice(0, 140),
+      details,
+      taskDate: date,
+      startTime: slot.startTime,
+      endTime,
+      endAt: end.toISOString(),
+      scheduledAt: scheduledAt.toISOString(),
+      personalityId: 'builder',
+      priority: item.goal.priority,
+      reminderMinutes: 10,
+      reminderChannel: 'both',
+      sourceKind: 'auto_goal',
+      goalId: item.goal.id,
+      keyResultId: item.kr.id,
+      energy: item.kr.energy,
+      estimatedMinutes: duration,
+    });
+  }
+  await setDayPlanLocked(date, true);
+  return { tasksCreated: chosen.length };
+}
+
+/**
+ * Idempotent daily wrapper for the cron tick: schedules goal tasks once per day,
+ * never deletes or recreates tasks that already exist for that date.
+ */
+export async function ensurePlannerGoalsScheduled(
+  date = istTodayKey(),
+): Promise<{ tasksCreated: number; alreadyScheduled: boolean; reason?: string }> {
+  await ensureInitialized();
+  const goals = await listPlannerGoals();
+  const activeGoals = goals.filter((goal) => goal.status === 'active');
+  if (activeGoals.length === 0) {
+    return { tasksCreated: 0, alreadyScheduled: false, reason: 'No active goals.' };
+  }
+  const hasActiveKeyResult = activeGoals.some((goal) =>
+    goal.keyResults.some((kr) => kr.status === 'active'),
+  );
+  if (!hasActiveKeyResult) {
+    return { tasksCreated: 0, alreadyScheduled: false, reason: 'No active key results.' };
+  }
+  const existing = (await getTasksForDate(date)).filter((task) => task.sourceKind === 'auto_goal');
+  if (existing.length > 0) {
+    return { tasksCreated: 0, alreadyScheduled: true };
+  }
+  const result = await autoSchedulePlannerGoals(date);
+  return { tasksCreated: result.tasksCreated, alreadyScheduled: false };
 }
 
 export async function listSystemDesignTopics(): Promise<SystemDesignTopic[]> {
@@ -635,8 +1054,9 @@ export async function getWarRoomSnapshot(targetDate = istTodayKey()): Promise<Wa
   await ensureInitialized();
   const db = await getSchedulerDb();
   const day = await getOrCreateWarRoomDay(targetDate);
-  const [tasks, recentRows, topics, jobs, ideas] = await Promise.all([
+  const [tasks, goals, recentRows, topics, jobs, ideas] = await Promise.all([
     getTasksForDate(targetDate),
+    listPlannerGoals(),
     db.prepare('SELECT * FROM war_room_days ORDER BY date DESC LIMIT 14').all<DayRow>(),
     listSystemDesignTopics(),
     listJobApplications(),
@@ -711,6 +1131,7 @@ export async function getWarRoomSnapshot(targetDate = istTodayKey()): Promise<Wa
     day,
     clockBlocks: USER_DAILY_CLOCK,
     tasks,
+    goals,
     recentDays,
     systemDesignTopics: topics,
     jobApplications: jobs,

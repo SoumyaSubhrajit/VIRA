@@ -4,6 +4,7 @@ import { dispatchFinanceEmail } from '@/lib/finance/email';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
 import { runBackgroundIntelSweep, runMonitoringTick } from '@/lib/monitoring/monitor';
 import { drainNotionOutbox } from '@/lib/notion/sync';
+import { ensurePlannerGoalsScheduled } from '@/lib/planner/db';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 import { dispatchScheduledWhatsAppBriefings } from '@/lib/whatsapp/notify';
 import { bearerMatches } from '@/lib/security/safeEqual';
@@ -30,7 +31,14 @@ async function timed<T>(fn: () => Promise<T>): Promise<{ value: T; ms: number }>
 }
 
 async function executeFullTick(startedAt: number) {
-  const names = ['scheduler', 'gym', 'finance', 'family', 'whatsapp', 'notion', 'monitoring'] as const;
+  const names = ['planner_goals', 'scheduler', 'gym', 'finance', 'family', 'whatsapp', 'notion', 'monitoring'] as const;
+
+  // Prep today's goal tasks before reminder dispatch so the same tick can see them.
+  const plannerResult = await timed(() => ensurePlannerGoalsScheduled()).then(
+    (value) => ({ status: 'fulfilled' as const, value }),
+    (reason: unknown) => ({ status: 'rejected' as const, reason }),
+  );
+
   const settled = await Promise.allSettled([
     timed(() => dispatchDueReminders()),
     timed(() => dispatchGymReminders()),
@@ -41,13 +49,14 @@ async function executeFullTick(startedAt: number) {
     timed(() => runMonitoringTick(new Date(), { includeBackgroundIntel: false })),
   ]);
 
-  const results = Object.fromEntries(settled.map((result, index) => [
+  const all = [plannerResult, ...settled];
+  const results = Object.fromEntries(all.map((result, index) => [
     names[index],
     result.status === 'fulfilled'
       ? { ok: true, ms: result.value.ms, result: result.value.value }
       : { ok: false, error: result.reason instanceof Error ? result.reason.message : String(result.reason) },
   ]));
-  const failed = settled.filter((result) => result.status === 'rejected').length;
+  const failed = all.filter((result) => result.status === 'rejected').length;
   return { ok: failed === 0, failed, durationMs: Date.now() - startedAt, results };
 }
 
@@ -71,9 +80,10 @@ async function handleTick(request: NextRequest) {
   });
 
   const failed = summary.failed;
+  const stageCount = Object.keys(summary.results).length;
   return NextResponse.json(
     summary,
-    { status: failed === 7 ? 500 : 200 },
+    { status: failed === stageCount ? 500 : 200 },
   );
 }
 

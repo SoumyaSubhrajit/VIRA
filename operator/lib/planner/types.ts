@@ -105,6 +105,43 @@ export interface WarRoomMetrics {
   appliedThisWeekCount: number;
 }
 
+export type GoalStatus = 'active' | 'paused' | 'done';
+export type KeyResultMetricType = 'count' | 'percent' | 'boolean' | 'currency' | 'duration';
+export type KeyResultStatus = 'active' | 'paused' | 'done';
+export type GoalEnergy = 'low' | 'medium' | 'high';
+
+export interface PlannerKeyResult {
+  id: string;
+  goalId: string;
+  title: string;
+  metricType: KeyResultMetricType;
+  unit: string;
+  baseline: number;
+  target: number;
+  current: number;
+  estimatedMinutes: number;
+  energy: GoalEnergy;
+  taskTemplate: string;
+  status: KeyResultStatus;
+  sortOrder: number;
+  updatedAt: string;
+}
+
+export interface PlannerGoal {
+  id: string;
+  title: string;
+  why: string;
+  deadline: string;
+  priority: 1 | 2 | 3;
+  successMetric: string;
+  targetValue: number;
+  currentValue: number;
+  confidence: number;
+  status: GoalStatus;
+  keyResults: PlannerKeyResult[];
+  updatedAt: string;
+}
+
 export interface GymPulse {
   date: string;
   workoutName: string;
@@ -165,6 +202,7 @@ export interface WarRoomSnapshot {
   day: WarRoomDay;
   clockBlocks: DailyClockBlock[];
   tasks: SchedulerTask[];
+  goals: PlannerGoal[];
   recentDays: WarRoomDay[];
   systemDesignTopics: SystemDesignTopic[];
   jobApplications: JobApplication[];

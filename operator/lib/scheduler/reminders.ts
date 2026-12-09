@@ -1,4 +1,4 @@
-import { sendViraMail } from '@/lib/mail/deliver';
+import { sendViraMail, viraAppUrl } from '@/lib/mail/deliver';
 import { adaptSubjectToMood } from '@/lib/mail/template';
 import { getViraMoodReport } from '@/lib/vira/mood';
 import {
@@ -128,6 +128,10 @@ function latestCompletionTime(tasks: SchedulerTask[]): number {
   return Math.max(0, ...tasks.map((task) => task.completedAt ? new Date(task.completedAt).getTime() : 0));
 }
 
+function taskActionUrl(id: string, action: 'done' | 'skip' | 'reopen'): string {
+  return viraAppUrl(`/api/scheduler/respond?id=${encodeURIComponent(id)}&action=${action}`);
+}
+
 export interface ReminderDispatchResult {
   sent: number;
   failed: number;
@@ -202,6 +206,16 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
         details: task.details || undefined,
         mood,
         scheduleLabel: `${task.reminderMinutes}m notice · ${settings.timezone}`,
+        primaryCta: {
+          label: 'Mark Done',
+          href: taskActionUrl(task.id, 'done'),
+          preserveLabel: true,
+        },
+        secondaryCta: {
+          label: 'Skip',
+          href: taskActionUrl(task.id, 'skip'),
+          preserveLabel: true,
+        },
       });
       const response = await sendViraMail({
         to: recipientEmail,
@@ -274,6 +288,20 @@ export async function dispatchDueReminders(now = new Date()): Promise<ReminderDi
             ? 'Rest is part of sustaining pace. Close the laptop gracefully tonight.'
             : 'Small honest progress compounds faster than ambitious plans sitting untouched.',
           scheduleLabel: `Locked plan ${checkInSlot.planDate} · every ${settings.checkInIntervalHours}h · ${settings.timezone}`,
+          primaryCta: focusTask
+            ? {
+                label: focusTask.status === 'completed' ? 'Reopen' : 'Mark Done',
+                href: taskActionUrl(focusTask.id, focusTask.status === 'completed' ? 'reopen' : 'done'),
+                preserveLabel: true,
+              }
+            : undefined,
+          secondaryCta: focusTask
+            ? {
+                label: 'Skip',
+                href: taskActionUrl(focusTask.id, 'skip'),
+                preserveLabel: true,
+              }
+            : undefined,
         });
         const response = await sendViraMail({
           to: recipientEmail,

@@ -30,6 +30,8 @@ export interface MissionEmailInput {
       modeLabel: string;
     }>;
   };
+  primaryCta?: { label: string; href: string; preserveLabel?: boolean };
+  secondaryCta?: { label: string; href: string; preserveLabel?: boolean };
 }
 
 export function formatTime12(time: string): string {
@@ -111,11 +113,11 @@ export async function renderMissionEmail(input: MissionEmailInput): Promise<Rend
         ? 'An hour passes quickly when split across five tabs. Pick one block below, silence notifications, and give it clean attention.'
         : 'Start before motivation asks for permission. Momentum usually arrives five minutes after you begin.'),
     mood: input.mood,
-    primaryCta: {
+    primaryCta: input.primaryCta ?? {
       label: 'Open War Room →',
       href: viraAppUrl('/planner'),
     },
-    secondaryCta: {
+    secondaryCta: input.secondaryCta ?? {
       label: 'Ask VIRA',
       href: viraAppUrl('/vira'),
     },

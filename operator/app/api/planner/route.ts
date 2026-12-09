@@ -7,12 +7,19 @@ import {
   stressTestStartupIdea,
 } from '@/lib/planner/ai';
 import {
+  autoSchedulePlannerGoals,
+  createPlannerGoal,
+  createPlannerKeyResult,
   createJobApplication,
   createStartupIdea,
+  deletePlannerGoal,
+  deletePlannerKeyResult,
   deleteJobApplication,
   deleteStartupIdea,
   getWarRoomSnapshot,
   istTodayKey,
+  updatePlannerGoal,
+  updatePlannerKeyResult,
   updateJobApplicationStatus,
   updateSystemDesignTopic,
   updateWarRoomDay,
@@ -145,6 +152,110 @@ export async function POST(request: NextRequest) {
       });
       await setDayPlanLocked(date, true).catch(() => null);
       return NextResponse.json({ ok: true, task });
+    }
+
+    if (action === 'create_goal') {
+      const title = String(body.title ?? '').trim();
+      const deadline = String(body.deadline ?? '').trim();
+      if (!title) return NextResponse.json({ error: 'Goal title is required.' }, { status: 400 });
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(deadline)) {
+        return NextResponse.json({ error: 'Goal deadline must be YYYY-MM-DD.' }, { status: 400 });
+      }
+      const goal = await createPlannerGoal({
+        title,
+        why: typeof body.why === 'string' ? body.why : '',
+        deadline,
+        priority: [1, 2, 3].includes(Number(body.priority)) ? Number(body.priority) as 1 | 2 | 3 : 2,
+        successMetric: typeof body.successMetric === 'string' ? body.successMetric : '',
+        targetValue: Number(body.targetValue ?? 100),
+        currentValue: Number(body.currentValue ?? 0),
+        confidence: Number(body.confidence ?? 0.6),
+      });
+      return NextResponse.json({ ok: true, goal });
+    }
+
+    if (action === 'update_goal') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Goal ID is required.' }, { status: 400 });
+      if (
+        body.deadline !== undefined &&
+        (typeof body.deadline !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.deadline))
+      ) {
+        return NextResponse.json({ error: 'Goal deadline must be YYYY-MM-DD.' }, { status: 400 });
+      }
+      const goal = await updatePlannerGoal(id, {
+        title: typeof body.title === 'string' ? body.title : undefined,
+        why: typeof body.why === 'string' ? body.why : undefined,
+        deadline: typeof body.deadline === 'string' ? body.deadline : undefined,
+        priority: [1, 2, 3].includes(Number(body.priority)) ? Number(body.priority) as 1 | 2 | 3 : undefined,
+        successMetric: typeof body.successMetric === 'string' ? body.successMetric : undefined,
+        targetValue: Number.isFinite(Number(body.targetValue)) ? Number(body.targetValue) : undefined,
+        currentValue: Number.isFinite(Number(body.currentValue)) ? Number(body.currentValue) : undefined,
+        confidence: Number.isFinite(Number(body.confidence)) ? Number(body.confidence) : undefined,
+        status:
+          typeof body.status === 'string' && ['active', 'paused', 'done'].includes(body.status)
+            ? body.status as 'active' | 'paused' | 'done'
+            : undefined,
+      });
+      return NextResponse.json({ ok: true, goal });
+    }
+
+    if (action === 'delete_goal') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Goal ID is required.' }, { status: 400 });
+      await deletePlannerGoal(id);
+      return NextResponse.json({ ok: true });
+    }
+
+    if (action === 'create_kr') {
+      const goalId = String(body.goalId ?? '');
+      const title = String(body.title ?? '').trim();
+      if (!goalId || !title) {
+        return NextResponse.json({ error: 'Goal ID and key result title are required.' }, { status: 400 });
+      }
+      const keyResult = await createPlannerKeyResult({
+        goalId,
+        title,
+        metricType: typeof body.metricType === 'string' ? body.metricType as 'count' | 'percent' | 'boolean' | 'currency' | 'duration' : 'count',
+        unit: typeof body.unit === 'string' ? body.unit : '',
+        baseline: Number(body.baseline ?? 0),
+        target: Number(body.target ?? 1),
+        current: Number(body.current ?? 0),
+        estimatedMinutes: Number(body.estimatedMinutes ?? 60),
+        energy: typeof body.energy === 'string' ? body.energy as 'low' | 'medium' | 'high' : 'medium',
+        taskTemplate: typeof body.taskTemplate === 'string' ? body.taskTemplate : title,
+      });
+      return NextResponse.json({ ok: true, keyResult });
+    }
+
+    if (action === 'update_kr') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Key result ID is required.' }, { status: 400 });
+      const keyResult = await updatePlannerKeyResult(id, {
+        title: typeof body.title === 'string' ? body.title : undefined,
+        metricType: typeof body.metricType === 'string' ? body.metricType as 'count' | 'percent' | 'boolean' | 'currency' | 'duration' : undefined,
+        unit: typeof body.unit === 'string' ? body.unit : undefined,
+        baseline: Number.isFinite(Number(body.baseline)) ? Number(body.baseline) : undefined,
+        target: Number.isFinite(Number(body.target)) ? Number(body.target) : undefined,
+        current: Number.isFinite(Number(body.current)) ? Number(body.current) : undefined,
+        estimatedMinutes: Number.isFinite(Number(body.estimatedMinutes)) ? Number(body.estimatedMinutes) : undefined,
+        energy: typeof body.energy === 'string' ? body.energy as 'low' | 'medium' | 'high' : undefined,
+        taskTemplate: typeof body.taskTemplate === 'string' ? body.taskTemplate : undefined,
+        status: typeof body.status === 'string' ? body.status as 'active' | 'paused' | 'done' : undefined,
+      });
+      return NextResponse.json({ ok: true, keyResult });
+    }
+
+    if (action === 'delete_kr') {
+      const id = String(body.id ?? '');
+      if (!id) return NextResponse.json({ error: 'Key result ID is required.' }, { status: 400 });
+      await deletePlannerKeyResult(id);
+      return NextResponse.json({ ok: true });
+    }
+
+    if (action === 'auto_schedule_goals') {
+      const result = await autoSchedulePlannerGoals(date);
+      return NextResponse.json({ ok: true, ...result });
     }
 
     if (action === 'toggle_task') {

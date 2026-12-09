@@ -51,6 +51,7 @@ export interface ViraMailSection {
 export interface ViraMailCta {
   label: string;
   href: string;
+  preserveLabel?: boolean;
 }
 
 export interface ViraEmailInput {
@@ -905,7 +906,9 @@ export async function renderViraEmail(input: ViraEmailInput): Promise<RenderedVi
                         },
                       },
                       mood?.state === 'fierce_push' || mood?.state === 'pleading_comeback'
-                        ? mood.actionLabel
+                        ? input.primaryCta.preserveLabel
+                          ? input.primaryCta.label
+                          : mood.actionLabel
                         : input.primaryCta.label,
                     )
                   : null,

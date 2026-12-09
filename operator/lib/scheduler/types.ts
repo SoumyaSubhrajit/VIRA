@@ -1,6 +1,8 @@
 export type PersonalityId = 'home' | 'builder' | 'free';
 export type TaskStatus = 'planned' | 'completed' | 'skipped';
 export type ReminderChannel = 'in_app' | 'email' | 'both';
+export type TaskSourceKind = 'manual' | 'auto_goal';
+export type TaskEnergy = 'low' | 'medium' | 'high';
 
 export interface PersonalityMode {
   id: PersonalityId;
@@ -31,6 +33,11 @@ export interface SchedulerTask {
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+  sourceKind: TaskSourceKind;
+  goalId: string | null;
+  keyResultId: string | null;
+  energy: TaskEnergy | null;
+  estimatedMinutes: number | null;
 }
 
 export interface SchedulerSettings {
@@ -79,6 +86,11 @@ export interface CreateTaskInput {
   priority?: 1 | 2 | 3;
   reminderMinutes?: number;
   reminderChannel?: ReminderChannel;
+  sourceKind?: TaskSourceKind;
+  goalId?: string | null;
+  keyResultId?: string | null;
+  energy?: TaskEnergy | null;
+  estimatedMinutes?: number | null;
 }
 
 export type UpdateTaskInput = Partial<CreateTaskInput> & {

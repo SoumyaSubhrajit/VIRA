@@ -36,6 +36,11 @@ type TaskRow = {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  source_kind?: SchedulerTask['sourceKind'];
+  goal_id?: string | null;
+  key_result_id?: string | null;
+  energy?: SchedulerTask['energy'];
+  estimated_minutes?: number | null;
 };
 
 type PersonalityRow = {
@@ -96,6 +101,7 @@ async function initialize(db: AsyncDatabase): Promise<void> {
       await Promise.all([
         db.prepare('SELECT checkin_start_time FROM scheduler_settings WHERE user_id=? LIMIT 1').get(DEFAULT_USER_ID),
         db.prepare('SELECT end_at FROM scheduler_tasks LIMIT 1').get(),
+        db.prepare('SELECT source_kind FROM scheduler_tasks LIMIT 1').get(),
         db.prepare('SELECT 1 FROM scheduler_day_plans LIMIT 1').get(),
       ]);
       return;
@@ -150,7 +156,12 @@ async function initialize(db: AsyncDatabase): Promise<void> {
       reminder_sent_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      completed_at TEXT
+      completed_at TEXT,
+      source_kind TEXT NOT NULL DEFAULT 'manual' CHECK (source_kind IN ('manual', 'auto_goal')),
+      goal_id TEXT,
+      key_result_id TEXT,
+      energy TEXT CHECK (energy IN ('low', 'medium', 'high')),
+      estimated_minutes INTEGER
     );
 
     CREATE INDEX IF NOT EXISTS idx_scheduler_tasks_user_date
@@ -175,6 +186,11 @@ async function initialize(db: AsyncDatabase): Promise<void> {
   await ensureColumn(db, 'scheduler_settings', 'checkin_end_time', "TEXT NOT NULL DEFAULT '22:00'");
   await ensureColumn(db, 'scheduler_settings', 'checkin_last_sent_at', 'TEXT');
   await ensureColumn(db, 'scheduler_tasks', 'end_at', 'TEXT');
+  await ensureColumn(db, 'scheduler_tasks', 'source_kind', "TEXT NOT NULL DEFAULT 'manual'");
+  await ensureColumn(db, 'scheduler_tasks', 'goal_id', 'TEXT');
+  await ensureColumn(db, 'scheduler_tasks', 'key_result_id', 'TEXT');
+  await ensureColumn(db, 'scheduler_tasks', 'energy', 'TEXT');
+  await ensureColumn(db, 'scheduler_tasks', 'estimated_minutes', 'INTEGER');
 
   const seedModes = db.transaction(async (transaction) => {
     const statement = transaction.prepare(`
@@ -238,6 +254,11 @@ function mapTask(row: TaskRow): SchedulerTask {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     completedAt: row.completed_at,
+    sourceKind: row.source_kind ?? 'manual',
+    goalId: row.goal_id ?? null,
+    keyResultId: row.key_result_id ?? null,
+    energy: row.energy ?? null,
+    estimatedMinutes: row.estimated_minutes ?? null,
   };
 }
 
@@ -403,11 +424,11 @@ export async function createTask(input: CreateTaskInput, userId = DEFAULT_USER_I
       INSERT INTO scheduler_tasks (
         id, user_id, title, details, task_date, start_time, end_time, end_at, scheduled_at,
         personality_id, status, priority, reminder_minutes, reminder_channel,
-        reminder_sent_at, created_at, updated_at, completed_at
+        reminder_sent_at, created_at, updated_at, completed_at, source_kind, goal_id, key_result_id, energy, estimated_minutes
       ) VALUES (
         @id, @userId, @title, @details, @taskDate, @startTime, @endTime, @endAt, @scheduledAt,
         @personalityId, 'planned', @priority, @reminderMinutes, @reminderChannel,
-        NULL, @createdAt, @updatedAt, NULL
+        NULL, @createdAt, @updatedAt, NULL, @sourceKind, @goalId, @keyResultId, @energy, @estimatedMinutes
       )
     `)
     .run({
@@ -424,6 +445,11 @@ export async function createTask(input: CreateTaskInput, userId = DEFAULT_USER_I
       priority: input.priority ?? 2,
       reminderMinutes: input.reminderMinutes ?? 15,
       reminderChannel: input.reminderChannel ?? 'both',
+      sourceKind: input.sourceKind ?? 'manual',
+      goalId: input.goalId ?? null,
+      keyResultId: input.keyResultId ?? null,
+      energy: input.energy ?? null,
+      estimatedMinutes: input.estimatedMinutes ?? null,
       createdAt: now,
       updatedAt: now,
     });
@@ -446,6 +472,11 @@ export async function updateTask(id: string, input: UpdateTaskInput, userId = DE
     priority: 'priority',
     reminderMinutes: 'reminder_minutes',
     reminderChannel: 'reminder_channel',
+    sourceKind: 'source_kind',
+    goalId: 'goal_id',
+    keyResultId: 'key_result_id',
+    energy: 'energy',
+    estimatedMinutes: 'estimated_minutes',
   };
   const assignments: string[] = [];
   const values: unknown[] = [];
@@ -480,6 +511,17 @@ export async function deleteTask(id: string, userId = DEFAULT_USER_ID): Promise<
     .prepare('DELETE FROM scheduler_tasks WHERE id = ? AND user_id = ?')
     .run(id, userId);
   return result.changes > 0;
+}
+
+export async function deleteTasksForDateBySource(
+  taskDate: string,
+  sourceKind: SchedulerTask['sourceKind'],
+  userId = DEFAULT_USER_ID,
+): Promise<number> {
+  const result = await (await getSchedulerDb())
+    .prepare('DELETE FROM scheduler_tasks WHERE user_id = ? AND task_date = ? AND source_kind = ?')
+    .run(userId, taskDate, sourceKind);
+  return result.changes;
 }
 
 export async function getPendingReminderTasks(now = new Date(), userId = DEFAULT_USER_ID): Promise<SchedulerTask[]> {

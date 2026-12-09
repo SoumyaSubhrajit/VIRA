@@ -18,10 +18,15 @@ import {
   Rocket,
   RotateCcw,
   Sparkles,
+  Target,
   Trash2,
 } from 'lucide-react';
 import type {
+  GoalStatus,
   JobApplicationStatus,
+  KeyResultStatus,
+  PlannerGoal,
+  PlannerKeyResult,
   SprintOutcome,
   SystemDesignStatus,
   SystemDesignTopic,
@@ -39,6 +44,27 @@ function formatTimer(seconds: number): string {
   const secs = s % 60;
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, value));
+}
+
+function goalProgressPercent(goal: PlannerGoal): number {
+  return clampPercent((goal.currentValue / Math.max(1, goal.targetValue)) * 100);
+}
+
+function keyResultProgressPercent(kr: PlannerKeyResult): number {
+  const span = kr.target - kr.baseline;
+  if (Math.abs(span) < 0.0001) return kr.current >= kr.target ? 100 : 0;
+  return clampPercent(((kr.current - kr.baseline) / span) * 100);
+}
+
+function addDaysToDateKey(dateKey: string, days: number): string {
+  const base = /^\d{4}-\d{2}-\d{2}$/.test(dateKey) ? dateKey : new Date().toISOString().slice(0, 10);
+  return new Date(new Date(`${base}T00:00:00Z`).getTime() + days * 86_400_000).toISOString().slice(0, 10);
+}
+
 
 export default function PlannerWarRoomPage() {
   const [snap, setSnap] = useState<WarRoomSnapshot | null>(null);
@@ -71,6 +97,31 @@ export default function PlannerWarRoomPage() {
   // Quick Task add
   const [taskTitle, setTaskTitle] = useState('');
   const [taskTime, setTaskTime] = useState('22:00');
+
+  // Goal / Key Result system
+  const [goalFormOpen, setGoalFormOpen] = useState(false);
+  const [goalDraft, setGoalDraft] = useState({
+    title: '',
+    why: '',
+    deadline: '',
+    priority: '2',
+    successMetric: '',
+    targetValue: '100',
+    currentValue: '0',
+    confidence: '60',
+  });
+  const [goalBusy, setGoalBusy] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [krFormGoalId, setKrFormGoalId] = useState<string | null>(null);
+  const [krDraft, setKrDraft] = useState({
+    title: '',
+    target: '10',
+    current: '0',
+    estimatedMinutes: '60',
+    energy: 'medium',
+    taskTemplate: '',
+  });
+  const [krBusy, setKrBusy] = useState(false);
 
   // System Design Drill state
   const [activeDrillTopic, setActiveDrillTopic] = useState<SystemDesignTopic | null>(null);
@@ -118,6 +169,25 @@ export default function PlannerWarRoomPage() {
   }, [loadSnapshot]);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const action = params.get('mailAction');
+    if (!action) return;
+    const taskTitle = params.get('task');
+    if (action === 'done' || action === 'skip' || action === 'reopen') {
+      const label = action === 'done' ? 'Marked done' : action === 'skip' ? 'Skipped' : 'Reopened';
+      setNoticeMsg(`${label} from email${taskTitle ? `: ${taskTitle}` : ''}`);
+    } else if (action === 'missing') {
+      setErrorMsg('That task no longer exists — it may have been deleted.');
+    } else {
+      setErrorMsg('That email action link was invalid.');
+    }
+    params.delete('mailAction');
+    params.delete('task');
+    const query = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
+  }, []);
+
+  useEffect(() => {
     if (!timerRunning) return;
     const id = setInterval(() => {
       setTimerSeconds((prev) => {
@@ -146,6 +216,153 @@ export default function PlannerWarRoomPage() {
       await loadSnapshot();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Update failed.');
+    }
+  };
+
+  const postPlanner = async (payload: Record<string, unknown>) => {
+    const res = await fetch('/api/planner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = (await res.json()) as { ok?: boolean; error?: string } & Record<string, unknown>;
+    if (!res.ok || !json.ok) throw new Error(json.error || 'Planner action failed.');
+    return json;
+  };
+
+  const openGoalForm = () => {
+    setGoalDraft({
+      title: '',
+      why: '',
+      deadline: addDaysToDateKey(snap?.today ?? '', 30),
+      priority: '2',
+      successMetric: '',
+      targetValue: '100',
+      currentValue: '0',
+      confidence: '60',
+    });
+    setGoalFormOpen(true);
+  };
+
+  const handleCreateGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goalDraft.title.trim() || !goalDraft.deadline || goalBusy) return;
+    setGoalBusy(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      await postPlanner({
+        action: 'create_goal',
+        title: goalDraft.title.trim(),
+        why: goalDraft.why.trim(),
+        deadline: goalDraft.deadline,
+        priority: Number(goalDraft.priority),
+        successMetric: goalDraft.successMetric.trim(),
+        targetValue: Number(goalDraft.targetValue || 100),
+        currentValue: Number(goalDraft.currentValue || 0),
+        confidence: clampPercent(Number(goalDraft.confidence || 60)) / 100,
+      });
+      setGoalFormOpen(false);
+      setNoticeMsg('Goal created. Add at least one key result, then plan tonight’s sprint.');
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not create goal.');
+    } finally {
+      setGoalBusy(false);
+    }
+  };
+
+  const handleUpdateGoal = async (id: string, patch: Record<string, unknown>, message?: string) => {
+    setErrorMsg('');
+    try {
+      await postPlanner({ action: 'update_goal', id, ...patch });
+      if (message) setNoticeMsg(message);
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update goal.');
+    }
+  };
+
+  const handleDeleteGoal = async (goal: PlannerGoal) => {
+    if (!window.confirm(`Delete “${goal.title}” and all of its key results?`)) return;
+    setErrorMsg('');
+    try {
+      await postPlanner({ action: 'delete_goal', id: goal.id });
+      setKrFormGoalId(null);
+      setNoticeMsg('Goal deleted.');
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete goal.');
+    }
+  };
+
+  const handleCreateKr = async (e: React.FormEvent, goalId: string) => {
+    e.preventDefault();
+    if (!krDraft.title.trim() || krBusy) return;
+    setKrBusy(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      await postPlanner({
+        action: 'create_kr',
+        goalId,
+        title: krDraft.title.trim(),
+        metricType: 'count',
+        target: Number(krDraft.target || 1),
+        current: Number(krDraft.current || 0),
+        estimatedMinutes: Number(krDraft.estimatedMinutes || 60),
+        energy: krDraft.energy,
+        taskTemplate: krDraft.taskTemplate.trim() || krDraft.title.trim(),
+      });
+      setKrFormGoalId(null);
+      setNoticeMsg('Key result added.');
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not add key result.');
+    } finally {
+      setKrBusy(false);
+    }
+  };
+
+  const handleUpdateKr = async (id: string, patch: Record<string, unknown>, message?: string) => {
+    setErrorMsg('');
+    try {
+      await postPlanner({ action: 'update_kr', id, ...patch });
+      if (message) setNoticeMsg(message);
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update key result.');
+    }
+  };
+
+  const handleDeleteKr = async (kr: PlannerKeyResult) => {
+    if (!window.confirm(`Delete key result “${kr.title}”?`)) return;
+    setErrorMsg('');
+    try {
+      await postPlanner({ action: 'delete_kr', id: kr.id });
+      setNoticeMsg('Key result deleted.');
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete key result.');
+    }
+  };
+
+  const handleAutoSchedule = async () => {
+    if (!snap || autoBusy) return;
+    setAutoBusy(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const json = await postPlanner({ action: 'auto_schedule_goals', date: snap.today });
+      const created = Number(json.tasksCreated ?? 0);
+      setNoticeMsg(
+        `Tonight’s sprint locked: ${created} goal task${created === 1 ? '' : 's'} placed into the 21:45 / 22:45 / 23:45 slots.`,
+      );
+      await loadSnapshot();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not auto-schedule goals.');
+    } finally {
+      setAutoBusy(false);
     }
   };
 
@@ -373,6 +590,21 @@ export default function PlannerWarRoomPage() {
   const metrics = snap?.metrics;
   const weeklyHours = ((metrics?.weeklyFocusMinutes ?? 0) / 60).toFixed(1);
   const weeklyTargetHours = ((metrics?.weeklyTargetMinutes ?? 1050) / 60).toFixed(1);
+  const goals = snap?.goals ?? [];
+  const activeGoals = goals.filter((goal) => goal.status === 'active');
+  const labelStyle: React.CSSProperties = {
+    display: 'grid',
+    gap: '3px',
+    fontSize: '10.5px',
+    fontWeight: 600,
+    color: 'var(--text-muted)',
+  };
+  const progressTrackStyle: React.CSSProperties = {
+    height: '6px',
+    borderRadius: '999px',
+    background: 'var(--bg-control, var(--bg-inset))',
+    overflow: 'hidden',
+  };
 
   return (
     <div className={styles.page}>
@@ -483,6 +715,624 @@ export default function PlannerWarRoomPage() {
           <div className={styles.glassCard}>Loading Daily War Room...</div>
         ) : tab === 'sprint' && day ? (
           <div className={styles.stack}>
+            {/* 3 Active Goals + KR autoscheduler */}
+            <section className={styles.glassCard} style={{ borderLeft: '4px solid var(--lime)' }}>
+              <div className={styles.sectionHeader}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <Target size={17} style={{ color: 'var(--lime)' }} />
+                    <h2 className={styles.sectionTitle}>3 Active Goals</h2>
+                    <span
+                      className={styles.badge}
+                      style={{
+                        color: activeGoals.length >= 3 ? 'var(--amber)' : 'var(--lime)',
+                        borderColor: activeGoals.length >= 3 ? 'var(--amber)' : 'var(--lime)',
+                      }}
+                    >
+                      {activeGoals.length}/3 active
+                    </span>
+                    <span className={styles.badge}>
+                      {goals.reduce((sum, goal) => sum + goal.keyResults.length, 0)} key results
+                    </span>
+                  </div>
+                  <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px', maxWidth: '720px' }}>
+                    Max 3 active goals. The auto-scheduler scores every key result by priority, deadline urgency, progress gap
+                    and energy, then locks the top 3 into tonight’s 21:45 / 22:45 / 23:45 sprint.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => (goalFormOpen ? setGoalFormOpen(false) : openGoalForm())}
+                    disabled={activeGoals.length >= 3 && !goalFormOpen}
+                  >
+                    <Plus size={14} />
+                    <span>{goalFormOpen ? 'Close Goal Form' : 'New Goal'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn active"
+                    onClick={() => void handleAutoSchedule()}
+                    disabled={autoBusy || activeGoals.length === 0}
+                  >
+                    <Sparkles size={14} />
+                    <span>{autoBusy ? 'Planning…' : 'Plan Tonight’s Sprint'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {goalFormOpen && (
+                <form
+                  onSubmit={handleCreateGoal}
+                  style={{
+                    display: 'grid',
+                    gap: '8px',
+                    border: '1px dashed var(--border-default)',
+                    borderRadius: '12px',
+                    padding: '0.85rem',
+                    marginBottom: '0.9rem',
+                  }}
+                >
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
+                    <input
+                      className={styles.input}
+                      style={{ gridColumn: '1 / -1', fontWeight: 700 }}
+                      placeholder="Goal title * (e.g. Land a senior systems role by March)"
+                      value={goalDraft.title}
+                      onChange={(e) => setGoalDraft((d) => ({ ...d, title: e.target.value }))}
+                      required
+                    />
+                    <input
+                      className={styles.input}
+                      style={{ gridColumn: '1 / -1' }}
+                      placeholder="Why this goal matters — the sentence you need to read at 22:45"
+                      value={goalDraft.why}
+                      onChange={(e) => setGoalDraft((d) => ({ ...d, why: e.target.value }))}
+                    />
+                    <label style={labelStyle}>
+                      Deadline *
+                      <input
+                        type="date"
+                        className={styles.input}
+                        value={goalDraft.deadline}
+                        onChange={(e) => setGoalDraft((d) => ({ ...d, deadline: e.target.value }))}
+                        required
+                      />
+                    </label>
+                    <label style={labelStyle}>
+                      Priority
+                      <select
+                        className={styles.select}
+                        value={goalDraft.priority}
+                        onChange={(e) => setGoalDraft((d) => ({ ...d, priority: e.target.value }))}
+                      >
+                        <option value="1">P1 · Must win</option>
+                        <option value="2">P2 · Important</option>
+                        <option value="3">P3 · Maintenance</option>
+                      </select>
+                    </label>
+                    <label style={labelStyle}>
+                      Success metric
+                      <input
+                        className={styles.input}
+                        placeholder="e.g. interview-ready system designs"
+                        value={goalDraft.successMetric}
+                        onChange={(e) => setGoalDraft((d) => ({ ...d, successMetric: e.target.value }))}
+                      />
+                    </label>
+                    <label style={labelStyle}>
+                      Current value
+                      <input
+                        type="number"
+                        className={styles.input}
+                        value={goalDraft.currentValue}
+                        onChange={(e) => setGoalDraft((d) => ({ ...d, currentValue: e.target.value }))}
+                      />
+                    </label>
+                    <label style={labelStyle}>
+                      Target value
+                      <input
+                        type="number"
+                        className={styles.input}
+                        value={goalDraft.targetValue}
+                        onChange={(e) => setGoalDraft((d) => ({ ...d, targetValue: e.target.value }))}
+                      />
+                    </label>
+                    <label style={labelStyle}>
+                      Confidence %
+                      <input
+                        type="number"
+                        min={5}
+                        max={100}
+                        className={styles.input}
+                        value={goalDraft.confidence}
+                        onChange={(e) => setGoalDraft((d) => ({ ...d, confidence: e.target.value }))}
+                      />
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    <button type="submit" className="btn active" disabled={goalBusy || !goalDraft.title.trim()}>
+                      {goalBusy ? 'Creating…' : 'Create Goal'}
+                    </button>
+                    <button type="button" className="btn" onClick={() => setGoalFormOpen(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {goals.length === 0 ? (
+                <div className={styles.blockCard} style={{ borderStyle: 'dashed' }}>
+                  <strong style={{ fontSize: '13px' }}>No goals locked yet.</strong>
+                  <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                    Write 3 outcomes that would actually change your quarter. For each, add 2–4 measurable key results. The
+                    scheduler turns them into tonight’s tasks — no morning re-planning required.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn active"
+                    style={{ alignSelf: 'flex-start' }}
+                    onClick={openGoalForm}
+                  >
+                    <Plus size={14} />
+                    <span>Create your first goal</span>
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))', gap: '0.85rem' }}>
+                  {goals.map((goal) => {
+                    const progress = goalProgressPercent(goal);
+                    const priorityColor =
+                      goal.priority === 1 ? 'var(--lime)' : goal.priority === 2 ? 'var(--amber)' : 'var(--text-muted)';
+                    return (
+                      <article
+                        key={goal.id}
+                        className={styles.blockCard}
+                        style={{
+                          borderColor: goal.status === 'active' ? 'var(--lime)' : 'var(--border-default)',
+                          opacity: goal.status === 'done' ? 0.72 : 1,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                            <span className={styles.badge} style={{ color: priorityColor, borderColor: priorityColor }}>
+                              P{goal.priority}
+                            </span>
+                            <span className={styles.badge}>{goal.keyResults.length} KR</span>
+                            <span
+                              className={styles.badge}
+                              style={{ color: progress >= 70 ? 'var(--lime)' : 'var(--text-muted)' }}
+                            >
+                              {Math.round(progress)}%
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <select
+                              className={styles.select}
+                              value={goal.priority}
+                              aria-label="Goal priority"
+                              onChange={(e) => void handleUpdateGoal(goal.id, { priority: Number(e.target.value) })}
+                            >
+                              <option value="1">P1</option>
+                              <option value="2">P2</option>
+                              <option value="3">P3</option>
+                            </select>
+                            <select
+                              className={styles.select}
+                              value={goal.status}
+                              aria-label="Goal status"
+                              onChange={(e) => void handleUpdateGoal(goal.id, { status: e.target.value as GoalStatus })}
+                            >
+                              <option value="active">Active</option>
+                              <option value="paused">Paused</option>
+                              <option value="done">Done</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteGoal(goal)}
+                              aria-label={`Delete goal ${goal.title}`}
+                              style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer' }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+
+                        <input
+                          className={styles.input}
+                          style={{ fontFamily: 'var(--font-display)', fontSize: '13.5px', fontWeight: 700 }}
+                          defaultValue={goal.title}
+                          aria-label="Goal title"
+                          onBlur={(e) => {
+                            const value = e.target.value.trim();
+                            if (value && value !== goal.title) void handleUpdateGoal(goal.id, { title: value });
+                          }}
+                        />
+                        <input
+                          className={styles.input}
+                          defaultValue={goal.why}
+                          placeholder="Why this matters…"
+                          aria-label="Goal rationale"
+                          onBlur={(e) => {
+                            const value = e.target.value.trim();
+                            if (value !== goal.why) void handleUpdateGoal(goal.id, { why: value });
+                          }}
+                        />
+
+                        <div style={{ display: 'grid', gap: '3px' }}>
+                          <div style={progressTrackStyle}>
+                            <div
+                              style={{
+                                height: '100%',
+                                width: `${progress}%`,
+                                borderRadius: '999px',
+                                background: priorityColor,
+                                transition: 'width 0.25s ease',
+                              }}
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              gap: '8px',
+                              fontSize: '10.5px',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <span>
+                              {goal.currentValue} / {goal.targetValue || 1} {goal.successMetric || 'units'}
+                            </span>
+                            <span>Deadline {goal.deadline}</span>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))', gap: '6px' }}>
+                          <label style={labelStyle}>
+                            Deadline
+                            <input
+                              type="date"
+                              className={styles.input}
+                              defaultValue={goal.deadline}
+                              onChange={(e) => {
+                                if (e.target.value && e.target.value !== goal.deadline) {
+                                  void handleUpdateGoal(goal.id, { deadline: e.target.value });
+                                }
+                              }}
+                            />
+                          </label>
+                          <label style={labelStyle}>
+                            Current
+                            <input
+                              type="number"
+                              className={styles.input}
+                              defaultValue={goal.currentValue}
+                              onBlur={(e) => {
+                                const value = Number(e.target.value);
+                                if (Number.isFinite(value) && value !== goal.currentValue) {
+                                  void handleUpdateGoal(goal.id, { currentValue: value });
+                                }
+                              }}
+                            />
+                          </label>
+                          <label style={labelStyle}>
+                            Target
+                            <input
+                              type="number"
+                              className={styles.input}
+                              defaultValue={goal.targetValue}
+                              onBlur={(e) => {
+                                const value = Number(e.target.value);
+                                if (Number.isFinite(value) && value !== goal.targetValue) {
+                                  void handleUpdateGoal(goal.id, { targetValue: value });
+                                }
+                              }}
+                            />
+                          </label>
+                          <label style={labelStyle}>
+                            Confidence %
+                            <input
+                              type="number"
+                              min={5}
+                              max={100}
+                              className={styles.input}
+                              defaultValue={Math.round(goal.confidence * 100)}
+                              onBlur={(e) => {
+                                const value = clampPercent(Number(e.target.value));
+                                if (Math.abs(value / 100 - goal.confidence) > 0.0001) {
+                                  void handleUpdateGoal(goal.id, { confidence: value / 100 });
+                                }
+                              }}
+                            />
+                          </label>
+                        </div>
+
+                        <input
+                          className={styles.input}
+                          defaultValue={goal.successMetric}
+                          placeholder="Success metric (e.g. 12 interview-ready system designs)"
+                          aria-label="Goal success metric"
+                          onBlur={(e) => {
+                            const value = e.target.value.trim();
+                            if (value !== goal.successMetric) void handleUpdateGoal(goal.id, { successMetric: value });
+                          }}
+                        />
+
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                          <span className={styles.statLabel}>Key Results</span>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: '3px 9px', fontSize: '11px' }}
+                            onClick={() => {
+                              if (krFormGoalId === goal.id) {
+                                setKrFormGoalId(null);
+                                return;
+                              }
+                              setKrFormGoalId(goal.id);
+                              setKrDraft({
+                                title: '',
+                                target: '10',
+                                current: '0',
+                                estimatedMinutes: '60',
+                                energy: 'medium',
+                                taskTemplate: '',
+                              });
+                            }}
+                          >
+                            <Plus size={12} />
+                            <span>{krFormGoalId === goal.id ? 'Cancel' : 'Add KR'}</span>
+                          </button>
+                        </div>
+
+                        {goal.keyResults.length === 0 ? (
+                          <p style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                            No key results yet. Add one measurable outcome the scheduler can turn into a task.
+                          </p>
+                        ) : (
+                          goal.keyResults.map((kr) => {
+                            const krProgress = keyResultProgressPercent(kr);
+                            return (
+                              <div
+                                key={kr.id}
+                                className={styles.clockRow}
+                                style={{
+                                  flexDirection: 'column',
+                                  alignItems: 'stretch',
+                                  gap: '5px',
+                                  background: 'var(--bg-control, var(--bg-inset))',
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                  <span
+                                    className={styles.badge}
+                                    style={{ color: krProgress >= 70 ? 'var(--lime)' : 'var(--text-muted)' }}
+                                  >
+                                    {Math.round(krProgress)}%
+                                  </span>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                    <select
+                                      className={styles.select}
+                                      value={kr.status}
+                                      aria-label="Key result status"
+                                      onChange={(e) =>
+                                        void handleUpdateKr(kr.id, { status: e.target.value as KeyResultStatus })
+                                      }
+                                    >
+                                      <option value="active">Active</option>
+                                      <option value="paused">Paused</option>
+                                      <option value="done">Done</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteKr(kr)}
+                                      aria-label={`Delete key result ${kr.title}`}
+                                      style={{
+                                        background: 'transparent',
+                                        border: 'none',
+                                        color: 'var(--text-dim)',
+                                        cursor: 'pointer',
+                                      }}
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <input
+                                  className={styles.input}
+                                  defaultValue={kr.title}
+                                  aria-label="Key result title"
+                                  onBlur={(e) => {
+                                    const value = e.target.value.trim();
+                                    if (value && value !== kr.title) void handleUpdateKr(kr.id, { title: value });
+                                  }}
+                                />
+
+                                <div style={progressTrackStyle}>
+                                  <div
+                                    style={{
+                                      height: '100%',
+                                      width: `${krProgress}%`,
+                                      borderRadius: '999px',
+                                      background: krProgress >= 70 ? 'var(--lime)' : 'var(--amber)',
+                                      transition: 'width 0.25s ease',
+                                    }}
+                                  />
+                                </div>
+
+                                <div
+                                  style={{
+                                    display: 'grid',
+                                    gridTemplateColumns: 'repeat(auto-fit, minmax(82px, 1fr))',
+                                    gap: '5px',
+                                  }}
+                                >
+                                  <label style={labelStyle}>
+                                    Current
+                                    <input
+                                      type="number"
+                                      className={styles.input}
+                                      defaultValue={kr.current}
+                                      onBlur={(e) => {
+                                        const value = Number(e.target.value);
+                                        if (Number.isFinite(value) && value !== kr.current) {
+                                          void handleUpdateKr(kr.id, { current: value });
+                                        }
+                                      }}
+                                    />
+                                  </label>
+                                  <label style={labelStyle}>
+                                    Target
+                                    <input
+                                      type="number"
+                                      className={styles.input}
+                                      defaultValue={kr.target}
+                                      onBlur={(e) => {
+                                        const value = Number(e.target.value);
+                                        if (Number.isFinite(value) && value !== kr.target) {
+                                          void handleUpdateKr(kr.id, { target: value });
+                                        }
+                                      }}
+                                    />
+                                  </label>
+                                  <label style={labelStyle}>
+                                    Minutes
+                                    <input
+                                      type="number"
+                                      min={15}
+                                      max={180}
+                                      className={styles.input}
+                                      defaultValue={kr.estimatedMinutes}
+                                      onBlur={(e) => {
+                                        const value = Number(e.target.value);
+                                        if (Number.isFinite(value) && value !== kr.estimatedMinutes) {
+                                          void handleUpdateKr(kr.id, { estimatedMinutes: value });
+                                        }
+                                      }}
+                                    />
+                                  </label>
+                                  <label style={labelStyle}>
+                                    Energy
+                                    <select
+                                      className={styles.select}
+                                      value={kr.energy}
+                                      onChange={(e) => void handleUpdateKr(kr.id, { energy: e.target.value })}
+                                    >
+                                      <option value="low">Low</option>
+                                      <option value="medium">Medium</option>
+                                      <option value="high">High</option>
+                                    </select>
+                                  </label>
+                                </div>
+
+                                <input
+                                  className={styles.input}
+                                  defaultValue={kr.taskTemplate}
+                                  placeholder="Auto-scheduled task text (defaults to KR title)"
+                                  aria-label="Key result task template"
+                                  onBlur={(e) => {
+                                    const value = e.target.value.trim();
+                                    if (value !== kr.taskTemplate) void handleUpdateKr(kr.id, { taskTemplate: value });
+                                  }}
+                                />
+                              </div>
+                            );
+                          })
+                        )}
+
+                        {krFormGoalId === goal.id && (
+                          <form
+                            onSubmit={(e) => void handleCreateKr(e, goal.id)}
+                            style={{
+                              display: 'grid',
+                              gap: '6px',
+                              border: '1px dashed var(--border-default)',
+                              borderRadius: '10px',
+                              padding: '0.6rem',
+                            }}
+                          >
+                            <input
+                              className={styles.input}
+                              placeholder="Key result title * (e.g. Ship 3 production-grade agents)"
+                              value={krDraft.title}
+                              onChange={(e) => setKrDraft((d) => ({ ...d, title: e.target.value }))}
+                              required
+                              autoFocus
+                            />
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(80px, 1fr))',
+                                gap: '5px',
+                              }}
+                            >
+                              <label style={labelStyle}>
+                                Current
+                                <input
+                                  type="number"
+                                  className={styles.input}
+                                  value={krDraft.current}
+                                  onChange={(e) => setKrDraft((d) => ({ ...d, current: e.target.value }))}
+                                />
+                              </label>
+                              <label style={labelStyle}>
+                                Target
+                                <input
+                                  type="number"
+                                  className={styles.input}
+                                  value={krDraft.target}
+                                  onChange={(e) => setKrDraft((d) => ({ ...d, target: e.target.value }))}
+                                />
+                              </label>
+                              <label style={labelStyle}>
+                                Minutes
+                                <input
+                                  type="number"
+                                  min={15}
+                                  max={180}
+                                  className={styles.input}
+                                  value={krDraft.estimatedMinutes}
+                                  onChange={(e) => setKrDraft((d) => ({ ...d, estimatedMinutes: e.target.value }))}
+                                />
+                              </label>
+                              <label style={labelStyle}>
+                                Energy
+                                <select
+                                  className={styles.select}
+                                  value={krDraft.energy}
+                                  onChange={(e) => setKrDraft((d) => ({ ...d, energy: e.target.value }))}
+                                >
+                                  <option value="low">Low</option>
+                                  <option value="medium">Medium</option>
+                                  <option value="high">High</option>
+                                </select>
+                              </label>
+                            </div>
+                            <input
+                              className={styles.input}
+                              placeholder="Task text the scheduler creates (defaults to KR title)"
+                              value={krDraft.taskTemplate}
+                              onChange={(e) => setKrDraft((d) => ({ ...d, taskTemplate: e.target.value }))}
+                            />
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                              <button type="submit" className="btn active" disabled={krBusy || !krDraft.title.trim()}>
+                                {krBusy ? 'Adding…' : 'Add Key Result'}
+                              </button>
+                              <button type="button" className="btn" onClick={() => setKrFormGoalId(null)}>
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
             {/* Second Brain Morning Brief & Anti-Bluffing Truth Engine */}
             <section
               className={styles.glassCard}
@@ -996,31 +1846,66 @@ export default function PlannerWarRoomPage() {
                   <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>No extra tasks for today.</p>
                 ) : (
                   <div className={styles.stack} style={{ gap: '0.45rem' }}>
-                    {snap?.tasks.map((t) => (
-                      <div key={t.id} className={styles.clockRow}>
+                    {snap?.tasks.map((t) => {
+                      const linkedGoal = (snap?.goals ?? []).find((goal) => goal.id === t.goalId);
+                      const isAuto = t.sourceKind === 'auto_goal';
+                      return (
                         <div
-                          onClick={() => void handleToggleTask(t.id)}
-                          style={{
-                            cursor: 'pointer',
-                            textDecoration: t.status === 'completed' ? 'line-through' : 'none',
-                            opacity: t.status === 'completed' ? 0.6 : 1,
-                          }}
+                          key={t.id}
+                          className={`${styles.clockRow} ${isAuto ? styles.clockRowFocus : ''}`}
+                          style={{ alignItems: 'center' }}
                         >
-                          <strong style={{ fontFamily: 'var(--font-mono)', marginRight: '8px' }}>
-                            {t.startTime}
-                          </strong>
-                          <span>{t.title}</span>
+                          <div
+                            onClick={() => void handleToggleTask(t.id)}
+                            style={{
+                              cursor: 'pointer',
+                              flex: 1,
+                              textDecoration: t.status === 'completed' ? 'line-through' : 'none',
+                              opacity: t.status === 'completed' ? 0.6 : t.status === 'skipped' ? 0.45 : 1,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <strong style={{ fontFamily: 'var(--font-mono)' }}>
+                                {t.startTime}
+                                {t.endTime ? `–${t.endTime}` : ''}
+                              </strong>
+                              <span>{t.title}</span>
+                              {isAuto && (
+                                <span
+                                  className={styles.badge}
+                                  style={{ color: 'var(--lime)', borderColor: 'var(--lime)' }}
+                                >
+                                  Goal sprint
+                                </span>
+                              )}
+                              {t.status === 'skipped' && (
+                                <span
+                                  className={styles.badge}
+                                  style={{ color: 'var(--amber)', borderColor: 'var(--amber)' }}
+                                >
+                                  Skipped
+                                </span>
+                              )}
+                            </div>
+                            {isAuto && linkedGoal && (
+                              <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                ↳ {linkedGoal.title}
+                                {t.estimatedMinutes ? ` · ${t.estimatedMinutes}m` : ''}
+                                {t.energy ? ` · ${t.energy} energy` : ''}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteTask(t.id)}
+                            aria-label="Delete task"
+                            style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer' }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteTask(t.id)}
-                          aria-label="Delete task"
-                          style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer' }}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
