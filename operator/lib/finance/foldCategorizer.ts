@@ -1,20 +1,9 @@
 import { getSchedulerDb } from '@/lib/scheduler/db';
 import { scrubSensitiveFinanceText } from '@/lib/security/crypto';
 import type { FoldTransaction } from './foldClient';
+import { ALLOWED_FOLD_CATEGORIES } from './foldCategories';
 
-export const ALLOWED_CATEGORIES = [
-  'Bill',
-  'Food & Drinks',
-  'Transport',
-  'Groceries',
-  'Shopping',
-  'Subscription',
-  'Entertainment',
-  'Investment',
-  'Medical',
-  'Transfers & P2P',
-  'Other',
-] as const;
+export const ALLOWED_CATEGORIES = ALLOWED_FOLD_CATEGORIES;
 
 const ALLOWED_SET = new Set<string>(ALLOWED_CATEGORIES);
 
@@ -33,6 +22,12 @@ async function ensureTable(): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_fold_ai_cat_merchant
         ON fold_ai_categories(merchant_key);
+      CREATE TABLE IF NOT EXISTS fold_user_categories (
+        tx_id TEXT PRIMARY KEY,
+        merchant_key TEXT NOT NULL,
+        category TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
   })();
   return initialized;
@@ -41,6 +36,53 @@ async function ensureTable(): Promise<void> {
 function normalizeMerchantKey(tx: FoldTransaction): string {
   const raw = (tx.merchant_name || tx.narration || '').trim().toLowerCase();
   return raw.replace(/\d{6,}/g, '').replace(/\s+/g, ' ').slice(0, 80);
+}
+
+// Categories the user confirmed directly in the finance tab. These override both
+// Fold's own tag and the AI suggestion, and stop the payment showing as "needs input".
+export async function getFoldCategoryOverrides(): Promise<Map<string, string>> {
+  await ensureTable();
+  const db = await getSchedulerDb();
+  const rows = await db
+    .prepare('SELECT tx_id AS txId, category FROM fold_user_categories')
+    .all<{ txId: string; category: string }>();
+  return new Map(rows.map((r) => [r.txId, r.category]));
+}
+
+export async function saveFoldCategoryOverride(
+  body: Record<string, unknown>,
+): Promise<void> {
+  const txId = body.sourceId;
+  const category = body.category;
+  const merchant = typeof body.merchant === 'string' ? body.merchant : '';
+  if (typeof txId !== 'string' || !txId) throw new Error('Missing transaction reference.');
+  if (typeof category !== 'string' || !ALLOWED_SET.has(category)) {
+    throw new Error('Choose a valid category for this payment.');
+  }
+  await ensureTable();
+  const db = await getSchedulerDb();
+  const merchantKey = merchant.trim().toLowerCase().replace(/\d{6,}/g, '').replace(/\s+/g, ' ').slice(0, 80);
+  await db
+    .prepare(
+      `INSERT INTO fold_user_categories (tx_id, merchant_key, category, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(tx_id) DO UPDATE SET
+         category = excluded.category,
+         merchant_key = excluded.merchant_key,
+         updated_at = excluded.updated_at`,
+    )
+    .run(txId, merchantKey, category, new Date().toISOString());
+  // Also mirror into the AI cache so the merchant rule and category summaries pick it up.
+  await db
+    .prepare(
+      `INSERT INTO fold_ai_categories (tx_id, merchant_key, category, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(tx_id) DO UPDATE SET
+         category = excluded.category,
+         merchant_key = excluded.merchant_key,
+         updated_at = excluded.updated_at`,
+    )
+    .run(txId, merchantKey, category, new Date().toISOString());
 }
 
 export function isUntaggedFoldTx(tx: FoldTransaction): boolean {

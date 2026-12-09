@@ -9,6 +9,8 @@ import {
 import {
   applyAiCategoriesToSummary,
   classifyUntaggedFoldTransactions,
+  getFoldCategoryOverrides,
+  isUntaggedFoldTx,
 } from '@/lib/finance/foldCategorizer';
 import { getFinanceReportInsights } from '@/lib/finance/financeInsights';
 import { getFinanceHistoryTransactions } from '@/lib/finance/db';
@@ -149,7 +151,7 @@ export async function GET(request: NextRequest) {
         date: string;
         label: string;
         totalSpent: number;
-        items: Array<{ id: string; merchant: string; category: string; amount: number; time: string }>;
+        items: Array<{ id: string; merchant: string; category: string; amount: number; time: string; reviewIn?: 'fold' | 'local' }>;
       }
     >();
 
@@ -160,6 +162,7 @@ export async function GET(request: NextRequest) {
 
     // Auto-classify untagged transactions for the selected month (cached in SQLite)
     const aiCatMap = await classifyUntaggedFoldTransactions(monthDebitTx);
+    const foldOverrides = await getFoldCategoryOverrides();
 
     if (monthDebitTx.length > 0) {
       for (const tx of monthDebitTx) {
@@ -169,11 +172,13 @@ export async function GET(request: NextRequest) {
         const time = dt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
         const amount = Math.round(tx.effective_amount || tx.amount);
         const merchant = tx.merchant_name || tx.narration || 'UPI Payment';
-        const category = tx.category?.name || aiCatMap.get(tx.id) || 'Untagged';
+        const override = foldOverrides.get(tx.id);
+        const category = override || tx.category?.name || aiCatMap.get(tx.id) || 'Untagged';
+        const needsInput = !override && isUntaggedFoldTx(tx);
 
         const group = dailyMap.get(dateKey) ?? { date: dateKey, label, totalSpent: 0, items: [] };
         group.totalSpent += amount;
-        group.items.push({ id: tx.id, merchant, category, amount, time });
+        group.items.push({ id: tx.id, merchant, category, amount, time, reviewIn: needsInput ? 'fold' : undefined });
         dailyMap.set(dateKey, group);
       }
     } else {
@@ -191,6 +196,7 @@ export async function GET(request: NextRequest) {
         group.totalSpent += amount;
         group.items.push({
           id: tx.sourceId,
+          reviewIn: tx.needsReview ? 'local' : undefined,
           merchant: tx.merchant || 'Payment',
           category: tx.category || 'Misc',
           amount,

@@ -17,6 +17,9 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import FinanceCommitments from '@/components/FinanceCommitments';
+import { FINANCE_CATEGORIES } from '@/lib/finance/categories';
+import { ALLOWED_FOLD_CATEGORIES } from '@/lib/finance/foldCategories';
 import { applyUiTheme, getSavedUiTheme, UI_THEMES, type UiTheme } from '@/lib/theme';
 
 interface CategoryRow {
@@ -31,6 +34,7 @@ interface DailyGroup {
   totalSpent: number;
   items: Array<{
     id: string;
+    reviewIn?: 'fold' | 'local';
     merchant: string;
     category: string;
     amount: number;
@@ -89,6 +93,64 @@ const rawInr = (amount: number) =>
     currency: 'INR',
     maximumFractionDigits: 0,
   }).format(amount);
+
+function FinanceDecisions({ groups, format, refresh }: {
+  groups: DailyGroup[];
+  format: (amount: number) => string;
+  refresh: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const payments = groups.flatMap(day => day.items.map(item => ({ ...item, date: day.date })));
+  const pending = payments.filter(item => item.reviewIn).sort((a, b) => b.amount - a.amount)[0];
+  const totals = new Map<string, number>();
+  for (const item of payments) totals.set(item.category, (totals.get(item.category) ?? 0) + item.amount);
+  const largest = [...totals].sort((a, b) => b[1] - a[1])[0];
+
+  const options: readonly string[] = pending?.reviewIn === 'fold' ? ALLOWED_FOLD_CATEGORIES : FINANCE_CATEGORIES;
+
+  async function confirm(category: string) {
+    if (!pending || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await fetch('/api/finance/control', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'review', provider: pending.reviewIn, sourceId: pending.id, category, merchant: pending.merchant, purpose: '', remember: false }),
+      });
+      if (!result.ok) throw new Error((await result.json()).error || 'Could not save review.');
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save review.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="grid gap-4 md:grid-cols-2">
+    <Card><CardHeader><CardTitle>Today’s decision</CardTitle></CardHeader><CardContent>
+      {largest ? <>
+        <p>Start with {largest[0]}: {format(largest[1])}, the largest category among this month’s recorded debits. Check which payments were optional before setting a savings target.</p>
+        <details><summary>Show the payments</summary><ul>{payments.filter(p => p.category === largest[0]).map(p =>
+          <li key={p.id}>{p.date} · {p.merchant} · {format(p.amount)}</li>)}</ul></details>
+      </> : <p>No debit payments recorded for the selected month.</p>}
+    </CardContent></Card>
+    <Card><CardHeader><CardTitle>Needs your input</CardTitle></CardHeader><CardContent>
+      {pending ? <>
+        <p>What was your {format(pending.amount)} payment to {pending.merchant} for? It’s the largest recorded debit still awaiting classification or confirmation.</p>
+        <details><summary>Show the payment</summary>{pending.date} · {pending.time} · {pending.category}</details>
+        <form key={pending.id} onSubmit={event => {
+          event.preventDefault();
+          void confirm(String(new FormData(event.currentTarget).get('category')));
+        }}>
+          <label>Category <select name="category" defaultValue={options.includes(pending.category as typeof options[number]) ? pending.category : options[0]}>{options.map(c => <option key={c}>{c}</option>)}</select></label>
+          <Button type="submit" disabled={busy}>Confirm category</Button>
+        </form>
+      </> : <p>No recorded debits awaiting review for this month.</p>}
+      {error && <p role="alert">{error}</p>}
+    </CardContent></Card>
+  </div>;
+}
 
 export default function FinancePage() {
   const [tab, setTab] = useState('month');
@@ -273,6 +335,7 @@ export default function FinancePage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <TabsList>
               <TabsTrigger value="month">This Month</TabsTrigger>
+              <TabsTrigger value="commitments">Commitments</TabsTrigger>
               <TabsTrigger value="monthly">Monthly Reports</TabsTrigger>
               <TabsTrigger value="yearly">Yearly Report</TabsTrigger>
             </TabsList>
@@ -292,7 +355,7 @@ export default function FinancePage() {
               </select>
             )}
 
-            {tab !== 'month' && data?.yearlyReport.availableYears && (
+            {(tab === 'monthly' || tab === 'yearly') && data?.yearlyReport.availableYears && (
               <select
                 aria-label="Select year"
                 value={selectedYear}
@@ -310,6 +373,7 @@ export default function FinancePage() {
 
           {/* ── VIEW 1: THIS MONTH ──────────────────────────────────────────── */}
           <TabsContent value="month" className="space-y-6">
+            {!stealth && !loading && thisMonth && <FinanceDecisions groups={thisMonth.dailyGroups} format={formatInr} refresh={() => loadReport(selectedMonth, selectedYear)} />}
             {/* Hero Budget Summary */}
             <Card>
               <CardContent className="p-6">
@@ -477,7 +541,12 @@ export default function FinancePage() {
             </Card>
           </TabsContent>
 
-          {/* ── VIEW 2: MONTHLY REPORTS ─────────────────────────────────────── */}
+          {/* ── VIEW 2: COMMITMENTS ─────────────────────────────────────────── */}
+          <TabsContent value="commitments" className="space-y-6">
+            <FinanceCommitments formatInr={formatInr} />
+          </TabsContent>
+
+          {/* ── VIEW 3: MONTHLY REPORTS ─────────────────────────────────────── */}
           <TabsContent value="monthly" className="space-y-6">
             {(data?.insights?.monthly.length ?? 0) > 0 && (
               <Card>

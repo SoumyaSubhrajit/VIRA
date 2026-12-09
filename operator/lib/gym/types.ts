@@ -184,5 +184,11 @@ export type GymOsSnapshot = {
   };
   progressPhotoCount: number;
   reminders: GymReminderStatus;
-  exerciseHints?: Record<string, { lastDate: string; lastSets: string; hint: string }>;
+  exerciseHints?: Record<string, {
+    lastDate: string;
+    lastSets: string;
+    hint: string;
+    lastWeightKg: number;
+    lastReps: number;
+  }>;
 };

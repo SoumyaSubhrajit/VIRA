@@ -14,14 +14,19 @@ import {
 import {
   ArrowLeft,
   Check,
+  Clock3,
   Dumbbell,
+  List,
   Mail,
   Palette,
   Play,
   Plus,
+  SkipForward,
+  TimerReset,
   Trash2,
   Trophy,
   X,
+  Zap,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -32,9 +37,12 @@ import { applyUiTheme, getSavedUiTheme, UI_THEMES, type UiTheme } from '@/lib/th
 import type { GymOsSnapshot, GymTemplateExercise } from '@/lib/gym/types';
 
 function todayIso(): string {
-  const now = new Date();
-  const offset = now.getTimezoneOffset() * 60_000;
-  return new Date(now.getTime() - offset).toISOString().slice(0, 10);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 }
 
 function formatShortDate(date: string): string {
@@ -44,6 +52,12 @@ function formatShortDate(date: string): string {
     month: 'short',
   });
 }
+
+function formatRestTime(seconds: number): string {
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+const REST_STORAGE_KEY = 'vira:gym-rest-timer';
 
 export default function GymOS() {
   const [tab, setTab] = useState('today');
@@ -56,6 +70,10 @@ export default function GymOS() {
 
   // Inline set inputs keyed by exercise id
   const [setInputs, setSetInputs] = useState<Record<string, { weight: string; reps: string }>>({});
+  const [focusMode, setFocusMode] = useState(false);
+  const [restEndsAt, setRestEndsAt] = useState<number | null>(null);
+  const [restSecondsLeft, setRestSecondsLeft] = useState(0);
+  const [restExercise, setRestExercise] = useState('');
 
   // Quick weight log
   const [weightInput, setWeightInput] = useState('');
@@ -80,6 +98,58 @@ export default function GymOS() {
     applyUiTheme(saved);
   }, []);
 
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(REST_STORAGE_KEY);
+      if (!saved) return;
+      const timer = JSON.parse(saved) as { endsAt?: number; exercise?: string };
+      if (typeof timer.endsAt === 'number' && timer.endsAt > Date.now()) {
+        setRestEndsAt(timer.endsAt);
+        setRestExercise(timer.exercise ?? 'Next set');
+      } else {
+        window.localStorage.removeItem(REST_STORAGE_KEY);
+      }
+    } catch {
+      window.localStorage.removeItem(REST_STORAGE_KEY);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!restEndsAt) return;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((restEndsAt - Date.now()) / 1000));
+      setRestSecondsLeft(left);
+      if (left > 0) return;
+      setRestEndsAt(null);
+      window.localStorage.removeItem(REST_STORAGE_KEY);
+      navigator.vibrate?.([180, 80, 180]);
+    };
+    tick();
+    const interval = window.setInterval(tick, 250);
+    return () => window.clearInterval(interval);
+  }, [restEndsAt]);
+
+  function startRest(seconds: number, exerciseName: string) {
+    const endsAt = Date.now() + seconds * 1000;
+    setRestEndsAt(endsAt);
+    setRestSecondsLeft(seconds);
+    setRestExercise(exerciseName);
+    window.localStorage.setItem(REST_STORAGE_KEY, JSON.stringify({ endsAt, exercise: exerciseName }));
+  }
+
+  function skipRest() {
+    setRestEndsAt(null);
+    setRestSecondsLeft(0);
+    window.localStorage.removeItem(REST_STORAGE_KEY);
+  }
+
+  function extendRest() {
+    if (!restEndsAt) return;
+    const endsAt = restEndsAt + 15_000;
+    setRestEndsAt(endsAt);
+    window.localStorage.setItem(REST_STORAGE_KEY, JSON.stringify({ endsAt, exercise: restExercise }));
+  }
+
   const syncFormState = useCallback((snap: GymOsSnapshot) => {
     setRemEnabled(snap.reminders.enabled);
     setRemEmail(snap.reminders.recipientEmail);
@@ -90,6 +160,21 @@ export default function GymOS() {
         ? String(snap.todayCheckIn.weightKg)
         : String(snap.profile.currentWeightKg),
     );
+    setSetInputs((previous) => {
+      const next = { ...previous };
+      for (const exercise of snap.todayTemplate.exercises) {
+        const current = next[exercise.id];
+        if (current?.weight || current?.reps) continue;
+        const hint = snap.exerciseHints?.[exercise.id];
+        if (hint) {
+          next[exercise.id] = {
+            weight: String(hint.lastWeightKg),
+            reps: String(hint.lastReps),
+          };
+        }
+      }
+      return next;
+    });
     setSelectedTemplateId((prev) => {
       const targetId = prev || snap.todayTemplate.id;
       const tpl = snap.templates.find((t) => t.id === targetId) ?? snap.templates[0];
@@ -125,7 +210,7 @@ export default function GymOS() {
     loadSnapshot(date);
   }, [date, loadSnapshot]);
 
-  async function postAction(payload: Record<string, unknown>, successMsg?: string) {
+  async function postAction(payload: Record<string, unknown>, successMsg?: string): Promise<boolean> {
     setBusy(true);
     setNotice('');
     try {
@@ -139,25 +224,36 @@ export default function GymOS() {
       setSnapshot(json as GymOsSnapshot);
       syncFormState(json as GymOsSnapshot);
       if (successMsg) setNotice(successMsg);
+      return true;
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Something went wrong');
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleLogSet(exerciseId: string, exerciseName: string) {
-    const input = setInputs[exerciseId] ?? { weight: '', reps: '' };
+  async function handleStartWorkout() {
+    if (!todayTemplate) return;
+    const started = await postAction(
+      { action: 'start_session', templateId: todayTemplate.id, prePain: 0 },
+      'Session started. Lock in.',
+    );
+    if (started) setFocusMode(true);
+  }
+
+  async function handleLogSet(exercise: GymTemplateExercise) {
+    const input = setInputs[exercise.id] ?? { weight: '', reps: '' };
     const weightKg = Number(input.weight);
     const reps = Number(input.reps);
-    if (!Number.isFinite(weightKg) || weightKg < 0 || !Number.isFinite(reps) || reps < 1) {
-      setNotice('Enter valid weight and reps');
+    if (!Number.isFinite(weightKg) || weightKg < 0 || !Number.isFinite(reps) || reps < 1 || !Number.isInteger(reps)) {
+      setNotice('Enter a valid weight and whole-number reps.');
       return;
     }
-    await postAction({
+    const saved = await postAction({
       action: 'log_set',
-      exerciseId,
-      exerciseName,
+      exerciseId: exercise.id,
+      exerciseName: exercise.name,
       weightKg,
       reps,
       rir: 2,
@@ -165,20 +261,31 @@ export default function GymOS() {
       warmup: false,
       notes: '',
     });
+    if (saved) {
+      startRest(exercise.restSeconds, exercise.name);
+      setNotice(`Set saved. Rest ${exercise.restSeconds}s, then move with intent.`);
+    }
   }
 
   async function handleFinishWorkout() {
-    if (!snapshot) return;
-    await postAction(
+    if (!snapshot || !window.confirm('Finish this workout? You can still review it afterwards.')) return;
+    const elapsedMinutes = snapshot.todaySession?.startedAt
+      ? Math.round((Date.now() - new Date(snapshot.todaySession.startedAt).getTime()) / 60_000)
+      : snapshot.profile.sessionMinutes;
+    const finished = await postAction(
       {
         action: 'finish_session',
-        durationMinutes: snapshot.profile.sessionMinutes || 90,
+        durationMinutes: Math.min(360, Math.max(1, elapsedMinutes || snapshot.profile.sessionMinutes || 90)),
         postPain: 0,
         postFatigue: 3,
         notes: '',
       },
-      'Workout completed!',
+      'Workout completed. Recovery mode on.',
     );
+    if (finished) {
+      skipRest();
+      setFocusMode(false);
+    }
   }
 
   async function handleSaveWeight() {
@@ -202,7 +309,7 @@ export default function GymOS() {
     setBusy(true);
     setNotice('');
     try {
-      await fetch('/api/gym/os', {
+      const profileResponse = await fetch('/api/gym/os', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -213,6 +320,8 @@ export default function GymOS() {
           sessionMinutes: Number(sessionMins) || 90,
         }),
       });
+      const profileJson = await profileResponse.json();
+      if (!profileResponse.ok) throw new Error(profileJson.error || 'Failed to save training time');
       const res = await fetch('/api/gym/os', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -266,21 +375,46 @@ export default function GymOS() {
   const loggedSetsCount = session?.sets.filter((s) => !s.warmup).length ?? 0;
   const sessionPct =
     totalTargetSets > 0 ? Math.min(100, Math.round((loggedSetsCount / totalTargetSets) * 100)) : 0;
+  const nextExercise = todayTemplate?.exercises.find((exercise) => {
+    const logged = session?.sets.filter(
+      (set) => !set.warmup && (set.exerciseId === exercise.id || set.exerciseName.toLowerCase() === exercise.name.toLowerCase()),
+    ).length ?? 0;
+    return logged < exercise.targetSets;
+  });
+  const visibleExercises = focusMode && nextExercise ? [nextExercise] : todayTemplate?.exercises ?? [];
+  const nextExerciseIndex = nextExercise && todayTemplate
+    ? todayTemplate.exercises.findIndex((exercise) => exercise.id === nextExercise.id) + 1
+    : 0;
+  const mobileCtaLabel = !session
+    ? 'Start Workout'
+    : session.status === 'completed'
+    ? 'Completed'
+    : nextExercise
+    ? `Next: ${nextExercise.name}`
+    : 'Finish Workout';
+
+  function scrollToNextExercise() {
+    if (!nextExercise) return;
+    document.getElementById(`gym-exercise-${nextExercise.id}`)?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  }
 
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* Minimal Header */}
-      <header className="sticky top-0 z-20 border-b border-border bg-card/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-5 py-3.5">
-          <div className="flex items-center gap-3">
+      <header className="sticky top-0 z-20 border-b border-border bg-card/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-2 px-3 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <Link
               href="/"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+              className="hidden items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors sm:inline-flex"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Operator
             </Link>
-            <span className="text-border">/</span>
+            <span className="hidden text-border sm:inline">/</span>
             <h1 className="text-sm font-semibold tracking-tight">Gym</h1>
             {session?.status === 'completed' && <Badge variant="success">Completed</Badge>}
             {session?.status === 'in_progress' && <Badge variant="warning">In Progress</Badge>}
@@ -292,9 +426,9 @@ export default function GymOS() {
               aria-label="Workout date"
               value={date}
               onChange={(e) => setDate(e.target.value)}
-              className="h-8 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground"
+              className="h-10 max-w-[142px] rounded-lg border border-border bg-card px-2 text-base font-medium text-foreground sm:h-8 sm:max-w-none sm:px-2.5 sm:text-xs"
             />
-            <div className="relative flex items-center">
+            <div className="relative hidden items-center sm:flex">
               <Palette className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted-foreground" />
               <select
                 aria-label="UI Style"
@@ -313,24 +447,24 @@ export default function GymOS() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-4xl px-5 py-8">
+      <main className={`mx-auto max-w-4xl px-3 pt-4 sm:px-5 sm:py-8 md:pb-8 ${session?.status === 'completed' ? 'pb-12' : 'pb-32'}`}>
         {notice && (
-          <div className="mb-4 rounded-lg border border-border bg-card px-3.5 py-2 text-xs font-medium text-emerald-600">
+          <div role="status" className="mb-4 rounded-lg border border-border bg-card px-3.5 py-3 text-sm font-medium text-emerald-600">
             {notice}
           </div>
         )}
 
         <Tabs value={tab} onValueChange={setTab}>
-          <TabsList>
-            <TabsTrigger value="today">Today</TabsTrigger>
-            <TabsTrigger value="progress">Progress</TabsTrigger>
-            <TabsTrigger value="plan">Plan & Reminders</TabsTrigger>
+          <TabsList className="grid w-full grid-cols-3">
+            <TabsTrigger value="today" className="min-h-11 px-2 text-sm sm:min-h-0 sm:text-xs">Today</TabsTrigger>
+            <TabsTrigger value="progress" className="min-h-11 px-2 text-sm sm:min-h-0 sm:text-xs">Progress</TabsTrigger>
+            <TabsTrigger value="plan" className="min-h-11 px-2 text-sm sm:min-h-0 sm:text-xs">Plan & Email</TabsTrigger>
           </TabsList>
 
           {/* ── TAB 1: TODAY ──────────────────────────────────────────────── */}
-          <TabsContent value="today" className="space-y-6">
+          <TabsContent value="today" className="mt-4 space-y-4 sm:mt-6 sm:space-y-6">
             <Card>
-              <CardContent className="p-6">
+              <CardContent className="p-4 sm:p-6">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div>
                     <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
@@ -344,16 +478,20 @@ export default function GymOS() {
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                     {snapshot && (
                       <select
                         aria-label="Switch today's workout"
                         value={todayTemplate?.id ?? ''}
                         disabled={busy}
-                        onChange={(e) =>
-                          postAction({ action: 'save_one_day_plan', templateId: e.target.value })
-                        }
-                        className="h-8 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground"
+                        onChange={(e) => {
+                          setFocusMode(false);
+                          void postAction(
+                            { action: 'save_schedule', assignments: [{ date, templateId: e.target.value }] },
+                            'Workout switched for this date.',
+                          );
+                        }}
+                        className="h-11 min-w-0 flex-1 rounded-lg border border-border bg-card px-2.5 text-base text-foreground sm:h-8 sm:flex-none sm:text-xs"
                       >
                         {snapshot.templates.map((t) => (
                           <option key={t.id} value={t.id}>
@@ -368,13 +506,8 @@ export default function GymOS() {
                         variant="default"
                         size="sm"
                         disabled={busy}
-                        onClick={() =>
-                          postAction({
-                            action: 'start_session',
-                            templateId: todayTemplate.id,
-                            prePain: 0,
-                          })
-                        }
+                        className="h-11 flex-1 text-sm sm:h-8 sm:flex-none sm:text-xs"
+                        onClick={handleStartWorkout}
                       >
                         <Play className="h-3.5 w-3.5" />
                         Start Workout
@@ -386,6 +519,7 @@ export default function GymOS() {
                         variant="default"
                         size="sm"
                         disabled={busy}
+                        className="hidden h-8 sm:inline-flex"
                         onClick={handleFinishWorkout}
                       >
                         <Check className="h-3.5 w-3.5" />
@@ -398,7 +532,7 @@ export default function GymOS() {
                 {todayTemplate && todayTemplate.exercises.length > 0 && (
                   <div className="mt-5 space-y-1.5">
                     <Progress value={sessionPct} />
-                    <div className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
+                    <div className="flex justify-between text-xs text-muted-foreground tabular-nums">
                       <span>
                         {loggedSetsCount} / {totalTargetSets} target sets logged
                       </span>
@@ -406,8 +540,60 @@ export default function GymOS() {
                     </div>
                   </div>
                 )}
+
+                {snapshot && todayTemplate && todayTemplate.weekday !== 0 && (
+                  <div className="mt-4 flex flex-col gap-3 border-t border-border pt-4 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+                    <span className="inline-flex items-start gap-2">
+                      <Mail className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      {snapshot.reminders.enabled
+                        ? `Briefing ${snapshot.reminders.schedule[0]?.time ?? ''} · ${todayTemplate.exercises.length} exercises · ${snapshot.profile.sessionMinutes} min`
+                        : 'Gym emails paused · enable them in Plan & Email'}
+                    </span>
+                    {session && session.status !== 'completed' && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="h-10 justify-start px-0 text-xs sm:h-8 sm:px-3"
+                        onClick={() => setFocusMode((current) => !current)}
+                      >
+                        {focusMode ? <List className="h-4 w-4" /> : <Zap className="h-4 w-4" />}
+                        {focusMode ? 'Show full workout' : 'Focus next exercise'}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </CardContent>
             </Card>
+
+            {restEndsAt && (
+              <Card className="border-emerald-500/50 bg-emerald-500/5">
+                <CardContent className="flex items-center justify-between gap-3 p-4">
+                  <div className="min-w-0">
+                    <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-600">
+                      <TimerReset className="h-4 w-4" /> Rest · {restExercise}
+                    </p>
+                    <p className="mt-1 text-4xl font-bold tabular-nums tracking-tight" aria-live="polite">
+                      {formatRestTime(restSecondsLeft)}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col gap-2 sm:flex-row">
+                    <Button type="button" variant="outline" className="h-11" onClick={extendRest}>
+                      <Clock3 className="h-4 w-4" /> +15s
+                    </Button>
+                    <Button type="button" variant="ghost" className="h-11" onClick={skipRest}>
+                      <SkipForward className="h-4 w-4" /> Skip
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            {focusMode && nextExercise && (
+              <div className="flex items-center justify-between rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">
+                <span>Up next · exercise {nextExerciseIndex} of {todayTemplate?.exercises.length}</span>
+                <span>{nextExercise.targetSets} sets · {nextExercise.restSeconds}s rest</span>
+              </div>
+            )}
 
             {/* Exercise Cards */}
             {todayTemplate?.weekday === 0 ? (
@@ -418,16 +604,16 @@ export default function GymOS() {
               </Card>
             ) : (
               <div className="space-y-3">
-                {(todayTemplate?.exercises ?? []).map((ex) => {
+                {visibleExercises.map((ex) => {
                   const logged =
                     session?.sets.filter(
-                      (s) => s.exerciseId === ex.id || s.exerciseName.toLowerCase() === ex.name.toLowerCase(),
+                      (s) => !s.warmup && (s.exerciseId === ex.id || s.exerciseName.toLowerCase() === ex.name.toLowerCase()),
                     ) ?? [];
                   const val = setInputs[ex.id] ?? { weight: '', reps: '' };
                   const hintInfo = snapshot?.exerciseHints?.[ex.id];
 
                   return (
-                    <Card key={ex.id}>
+                    <Card key={ex.id} id={`gym-exercise-${ex.id}`} className="scroll-mt-32">
                       <CardContent className="p-4 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
@@ -435,10 +621,10 @@ export default function GymOS() {
                               <span className="text-[11px] font-mono text-muted-foreground">
                                 {String(ex.order).padStart(2, '0')}
                               </span>
-                              <span className="text-sm font-semibold">{ex.name}</span>
+                              <span className="text-base font-semibold sm:text-sm">{ex.name}</span>
                             </div>
                             <p className="text-xs text-muted-foreground">
-                              {ex.muscleGroup} · {ex.targetSets} × {ex.minReps}–{ex.maxReps} reps
+                              {ex.muscleGroup} · {ex.targetSets} × {ex.minReps}–{ex.maxReps} reps · {ex.restSeconds}s rest
                             </p>
                             {hintInfo && (
                               <p className="mt-1 text-[11px] font-medium text-emerald-600">
@@ -464,7 +650,7 @@ export default function GymOS() {
                                   aria-label="Delete set"
                                   disabled={busy}
                                   onClick={() => postAction({ action: 'delete_set', setId: set.id })}
-                                  className="text-muted-foreground hover:text-red-600 cursor-pointer"
+                                  className="-mr-1 inline-flex h-9 w-9 items-center justify-center text-muted-foreground hover:text-red-600 cursor-pointer"
                                 >
                                   <X className="h-3 w-3" />
                                 </button>
@@ -473,40 +659,63 @@ export default function GymOS() {
                           </div>
                         )}
 
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="number"
-                            step="0.5"
-                            placeholder="Weight (kg)"
-                            value={val.weight}
-                            onChange={(e) =>
-                              setSetInputs((prev) => ({
-                                ...prev,
-                                [ex.id]: { ...val, weight: e.target.value },
-                              }))
-                            }
-                            className="h-8 w-28 rounded-lg border border-border bg-background px-2.5 text-xs tabular-nums"
-                          />
-                          <input
-                            type="number"
-                            placeholder="Reps"
-                            value={val.reps}
-                            onChange={(e) =>
-                              setSetInputs((prev) => ({
-                                ...prev,
-                                [ex.id]: { ...val, reps: e.target.value },
-                              }))
-                            }
-                            className="h-8 w-20 rounded-lg border border-border bg-background px-2.5 text-xs tabular-nums"
-                          />
+                        <div className="grid grid-cols-2 gap-2 sm:flex sm:items-end">
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Weight · kg</span>
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min="0"
+                              step="0.5"
+                              enterKeyHint="next"
+                              aria-label={`Weight for ${ex.name} in kilograms`}
+                              placeholder={hintInfo ? String(hintInfo.lastWeightKg) : '0'}
+                              value={val.weight}
+                              onChange={(e) =>
+                                setSetInputs((prev) => ({
+                                  ...prev,
+                                  [ex.id]: { ...val, weight: e.target.value },
+                                }))
+                              }
+                              className="h-12 w-full rounded-lg border border-border bg-background px-3 text-base font-semibold tabular-nums sm:h-9 sm:w-32 sm:text-sm"
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Reps</span>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min="1"
+                              step="1"
+                              enterKeyHint="done"
+                              aria-label={`Reps for ${ex.name}`}
+                              placeholder={hintInfo ? String(hintInfo.lastReps) : String(ex.minReps)}
+                              value={val.reps}
+                              onChange={(e) =>
+                                setSetInputs((prev) => ({
+                                  ...prev,
+                                  [ex.id]: { ...val, reps: e.target.value },
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !busy) void handleLogSet(ex);
+                              }}
+                              className="h-12 w-full rounded-lg border border-border bg-background px-3 text-base font-semibold tabular-nums sm:h-9 sm:w-24 sm:text-sm"
+                            />
+                          </label>
                           <Button
                             size="sm"
-                            variant="outline"
+                            variant="default"
                             disabled={busy}
-                            onClick={() => handleLogSet(ex.id, ex.name)}
+                            className="col-span-2 h-12 text-sm sm:col-span-1 sm:h-9 sm:px-4"
+                            onClick={() => handleLogSet(ex)}
                           >
-                            <Plus className="h-3.5 w-3.5" />
-                            Log Set
+                            <Plus className="h-4 w-4" />
+                            {busy
+                              ? 'Saving...'
+                              : logged.length >= ex.targetSets
+                              ? `Extra set ${logged.length + 1}`
+                              : `Log set ${logged.length + 1}`}
                           </Button>
                         </div>
                       </CardContent>
@@ -518,7 +727,7 @@ export default function GymOS() {
           </TabsContent>
 
           {/* ── TAB 2: PROGRESS ───────────────────────────────────────────── */}
-          <TabsContent value="progress" className="space-y-6">
+          <TabsContent value="progress" className="mt-4 space-y-4 sm:mt-6 sm:space-y-6">
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
               <Card>
                 <CardContent className="p-4">
@@ -537,7 +746,7 @@ export default function GymOS() {
                     Streak
                   </p>
                   <p className="mt-1 text-xl font-bold tabular-nums">
-                    {snapshot?.trends.streak ?? 0} days
+                    {snapshot?.trends.streak ?? 0} {(snapshot?.trends.streak ?? 0) === 1 ? 'day' : 'days'}
                   </p>
                 </CardContent>
               </Card>
@@ -625,7 +834,7 @@ export default function GymOS() {
                           setDate(day.date);
                           setTab('today');
                         }}
-                        className={`flex flex-col items-center rounded-lg border p-2.5 text-center transition-all cursor-grab active:cursor-grabbing ${
+                        className={`flex min-h-14 flex-col items-center justify-center rounded-lg border p-2 text-center transition-all cursor-grab active:cursor-grabbing sm:min-h-0 sm:p-2.5 ${
                           isDropTarget
                             ? 'border-emerald-600 ring-2 ring-emerald-500/30 bg-emerald-500/10 scale-[1.03]'
                             : isDragging
@@ -637,13 +846,13 @@ export default function GymOS() {
                             : 'border-border bg-card hover:bg-muted/50'
                         }`}
                       >
-                        <span className="text-[11px] font-medium text-muted-foreground">
+                        <span className="text-[10px] font-medium text-muted-foreground">
                           {day.weekday}
                         </span>
-                        <span className="mt-1 text-xs font-bold">
+                        <span className="mt-1 text-sm font-bold sm:text-xs">
                           {done ? '✓' : rest ? 'Rest' : day.template.shortName}
                         </span>
-                        <span className="mt-0.5 text-[10px] text-muted-foreground truncate max-w-full">
+                        <span className="mt-0.5 hidden max-w-full truncate text-[10px] text-muted-foreground sm:block">
                           {day.template.name}
                         </span>
                       </button>
@@ -663,13 +872,15 @@ export default function GymOS() {
                 <div className="flex items-center gap-2">
                   <input
                     type="number"
+                    inputMode="decimal"
                     step="0.1"
                     value={weightInput}
                     onChange={(e) => setWeightInput(e.target.value)}
                     placeholder="kg"
-                    className="h-8 w-24 rounded-lg border border-border bg-background px-2.5 text-xs tabular-nums"
+                    aria-label="Body weight in kilograms"
+                    className="h-11 w-28 rounded-lg border border-border bg-background px-3 text-base tabular-nums sm:h-8 sm:w-24 sm:text-xs"
                   />
-                  <Button size="sm" variant="default" disabled={busy} onClick={handleSaveWeight}>
+                  <Button size="sm" variant="default" disabled={busy} className="h-11 sm:h-8" onClick={handleSaveWeight}>
                     Save Weight
                   </Button>
                 </div>
@@ -752,18 +963,18 @@ export default function GymOS() {
             </Card>
           </TabsContent>
 
-          {/* ── TAB 3: PLAN & REMINDERS ───────────────────────────────────── */}
-          <TabsContent value="plan" className="space-y-6">
+          {/* ── TAB 3: PLAN & EMAIL ───────────────────────────────────────── */}
+          <TabsContent value="plan" className="mt-4 space-y-4 sm:mt-6 sm:space-y-6">
             {/* Reminders */}
             <Card>
-              <CardHeader className="flex-row items-center justify-between space-y-0">
+              <CardHeader className="flex-col gap-2 space-y-0 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <CardTitle>Daily Gym Reminders</CardTitle>
+                  <CardTitle>Daily Email Briefing</CardTitle>
                   <CardDescription>
-                    Briefing 30m before · Debrief after session
+                    Full workout, previous loads and targets · delivered 30m before
                   </CardDescription>
                 </div>
-                <Badge variant={remEnabled ? 'success' : 'muted'}>
+                <Badge variant={remEnabled ? 'success' : 'muted'} className="self-start sm:self-auto">
                   {remEnabled ? 'Active' : 'Paused'}
                 </Badge>
               </CardHeader>
@@ -775,39 +986,42 @@ export default function GymOS() {
                       type="time"
                       value={startTime}
                       onChange={(e) => setStartTime(e.target.value)}
-                      className="block h-9 w-full rounded-lg border border-border bg-background px-3 text-xs"
+                      className="block h-11 w-full rounded-lg border border-border bg-background px-3 text-base sm:h-9 sm:text-xs"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
                     <span className="text-muted-foreground">Duration (mins)</span>
                     <input
                       type="number"
+                      inputMode="numeric"
                       min={15}
                       max={240}
                       value={sessionMins}
                       onChange={(e) => setSessionMins(e.target.value)}
-                      className="block h-9 w-full rounded-lg border border-border bg-background px-3 text-xs tabular-nums"
+                      className="block h-11 w-full rounded-lg border border-border bg-background px-3 text-base tabular-nums sm:h-9 sm:text-xs"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
                     <span className="text-muted-foreground">Email</span>
                     <input
                       type="email"
+                      autoComplete="email"
                       value={remEmail}
                       onChange={(e) => setRemEmail(e.target.value)}
-                      className="block h-9 w-full rounded-lg border border-border bg-background px-3 text-xs"
+                      className="block h-11 w-full rounded-lg border border-border bg-background px-3 text-base sm:h-9 sm:text-xs"
                     />
                   </label>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:items-center sm:justify-between">
+                  <label className="inline-flex min-h-11 items-center gap-2 text-sm cursor-pointer">
                     <input
                       type="checkbox"
                       checked={remEnabled}
                       onChange={(e) => setRemEnabled(e.target.checked)}
+                      className="h-5 w-5 accent-emerald-600"
                     />
-                    Enable daily email reminders
+                    Enable daily email briefings
                   </label>
 
                   <div className="flex gap-2">
@@ -815,21 +1029,63 @@ export default function GymOS() {
                       variant="outline"
                       size="sm"
                       disabled={busy || !remEmail}
+                      className="h-11 flex-1 text-sm sm:h-8 sm:flex-none sm:text-xs"
                       onClick={handleSendTestEmail}
                     >
-                      <Mail className="h-3.5 w-3.5" />
-                      Send Test Email
+                      <Mail className="h-4 w-4" />
+                      Send Test
                     </Button>
-                    <Button variant="default" size="sm" disabled={busy} onClick={handleSaveReminders}>
-                      Save Reminders
+                    <Button
+                      variant="default"
+                      size="sm"
+                      disabled={busy}
+                      className="h-11 flex-1 text-sm sm:h-8 sm:flex-none sm:text-xs"
+                      onClick={handleSaveReminders}
+                    >
+                      Save Email
                     </Button>
                   </div>
                 </div>
 
                 {snapshot && (
-                  <div className="rounded-lg border border-border bg-muted/40 p-3 text-[11px] text-muted-foreground">
-                    Schedule:{' '}
-                    {snapshot.reminders.schedule.map((s) => `${s.time} ${s.label}`).join(' · ')}
+                  <div className="space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Today&apos;s delivery timeline
+                    </p>
+                    <div className="divide-y divide-border rounded-lg border border-border">
+                      {snapshot.reminders.schedule.map((item) => {
+                        const delivery = snapshot.reminders.deliveries.find((entry) => entry.slot === item.slot);
+                        return (
+                          <div key={item.slot} className="flex items-start justify-between gap-3 p-3 text-xs">
+                            <div className="min-w-0">
+                              <p className="font-semibold tabular-nums">
+                                {item.time} · {item.label}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-muted-foreground">{item.purpose}</p>
+                              {delivery?.error && (
+                                <p className="mt-1 text-[11px] text-red-600">{delivery.error}</p>
+                              )}
+                            </div>
+                            <Badge
+                              variant={
+                                delivery?.status === 'sent'
+                                  ? 'success'
+                                  : delivery?.status === 'failed'
+                                  ? 'warning'
+                                  : 'muted'
+                              }
+                            >
+                              {delivery?.status ?? 'Scheduled'}
+                            </Badge>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Delivery requires the app scheduler or an external cron hitting{' '}
+                      <code className="rounded bg-muted px-1 py-0.5">/api/cron/tick</code> every
+                      minute. Test first, then trust it.
+                    </p>
                   </div>
                 )}
               </CardContent>
@@ -847,6 +1103,7 @@ export default function GymOS() {
                     <Button
                       key={tpl.id}
                       size="sm"
+                      className="min-h-10"
                       variant={selectedTemplateId === tpl.id ? 'default' : 'outline'}
                       onClick={() => {
                         setSelectedTemplateId(tpl.id);
@@ -873,7 +1130,8 @@ export default function GymOS() {
                             next[idx] = { ...ex, name: e.target.value };
                             setEditingExercises(next);
                           }}
-                          className="col-span-6 h-8 rounded-lg border border-border bg-background px-2.5 text-xs"
+                          aria-label="Exercise name"
+                          className="col-span-6 h-11 rounded-lg border border-border bg-background px-2.5 text-base sm:h-8 sm:text-xs"
                         />
                         <input
                           type="number"
@@ -884,7 +1142,8 @@ export default function GymOS() {
                             setEditingExercises(next);
                           }}
                           aria-label="Sets"
-                          className="col-span-2 h-8 rounded-lg border border-border bg-background px-2 text-xs tabular-nums"
+                          inputMode="numeric"
+                          className="col-span-2 h-11 rounded-lg border border-border bg-background px-2 text-base tabular-nums sm:h-8 sm:text-xs"
                         />
                         <input
                           type="number"
@@ -895,14 +1154,15 @@ export default function GymOS() {
                             setEditingExercises(next);
                           }}
                           aria-label="Min reps"
-                          className="col-span-2 h-8 rounded-lg border border-border bg-background px-2 text-xs tabular-nums"
+                          inputMode="numeric"
+                          className="col-span-2 h-11 rounded-lg border border-border bg-background px-2 text-base tabular-nums sm:h-8 sm:text-xs"
                         />
                         <button
                           type="button"
                           onClick={() =>
                             setEditingExercises(editingExercises.filter((_, i) => i !== idx))
                           }
-                          className="col-span-2 inline-flex h-8 items-center justify-center rounded-lg border border-border text-muted-foreground hover:text-red-600 cursor-pointer"
+                          className="col-span-2 inline-flex h-11 items-center justify-center rounded-lg border border-border text-muted-foreground hover:text-red-600 cursor-pointer sm:h-8"
                           aria-label="Remove exercise"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -914,6 +1174,7 @@ export default function GymOS() {
                       <Button
                         size="sm"
                         variant="outline"
+                        className="h-11 sm:h-8"
                         onClick={() =>
                           setEditingExercises([
                             ...editingExercises,
@@ -938,6 +1199,7 @@ export default function GymOS() {
                         size="sm"
                         variant="default"
                         disabled={busy}
+                        className="h-11 sm:h-8"
                         onClick={() =>
                           postAction(
                             {
@@ -963,6 +1225,67 @@ export default function GymOS() {
           <p className="py-12 text-center text-xs text-muted-foreground">Loading gym...</p>
         )}
       </main>
+
+      {snapshot && todayTemplate?.weekday !== 0 && session?.status !== 'completed' && (
+        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-card/95 px-3 py-3 shadow-[0_-10px_30px_rgba(0,0,0,0.12)] backdrop-blur-md md:hidden">
+          <div className="mx-auto flex max-w-4xl items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                {restEndsAt ? `Rest ${formatRestTime(restSecondsLeft)}` : `${loggedSetsCount}/${totalTargetSets} sets · ${sessionPct}%`}
+              </p>
+              <p className="truncate text-sm font-semibold">
+                {mobileCtaLabel}
+              </p>
+            </div>
+
+            {!session && (
+              <Button
+                type="button"
+                variant="default"
+                disabled={busy}
+                className="h-12 px-4 text-sm"
+                onClick={handleStartWorkout}
+              >
+                <Play className="h-4 w-4" />
+                Start
+              </Button>
+            )}
+
+            {session && (
+              <>
+                {restEndsAt ? (
+                  <Button type="button" variant="outline" className="h-12 px-3 text-sm" onClick={skipRest}>
+                    Skip
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-12 px-3 text-sm"
+                    onClick={() => {
+                      setFocusMode(true);
+                      window.setTimeout(scrollToNextExercise, 0);
+                    }}
+                  >
+                    <Zap className="h-4 w-4" />
+                    Focus
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={busy}
+                  className="h-12 px-3 text-sm"
+                  onClick={handleFinishWorkout}
+                >
+                  <Check className="h-4 w-4" />
+                  Done
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

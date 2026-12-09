@@ -597,8 +597,8 @@ async function batchExerciseHints(
   database: AsyncDatabase,
   date: string,
   exercises: GymTemplateExercise[],
-): Promise<Record<string, { lastDate: string; lastSets: string; hint: string }>> {
-  const result: Record<string, { lastDate: string; lastSets: string; hint: string }> = {};
+): Promise<Record<string, { lastDate: string; lastSets: string; hint: string; lastWeightKg: number; lastReps: number }>> {
+  const result: Record<string, { lastDate: string; lastSets: string; hint: string; lastWeightKg: number; lastReps: number }> = {};
   if (exercises.length === 0) return result;
 
   const uniqueLowerNames = [...new Set(exercises.map((ex) => ex.name.toLowerCase()))];
@@ -645,7 +645,13 @@ async function batchExerciseHints(
     const hint = hitMaxAll
       ? `All ${ex.targetSets} sets hit ${ex.maxReps}+ reps → try ${topWeight + 2.5}kg today`
       : `Match ${topWeight}kg and push for +1 rep per set`;
-    result[ex.id] = { lastDate, lastSets, hint };
+    result[ex.id] = {
+      lastDate,
+      lastSets,
+      hint,
+      lastWeightKg: prevSets[0].weightKg,
+      lastReps: prevSets[0].reps,
+    };
   }
   return result;
 }

@@ -1,13 +1,14 @@
 'use client';
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
-import type { GymData, FinanceData, CareerData, MemoryEntry } from '@/lib/types';
+import type { GymData, FinanceData, MemoryEntry } from '@/lib/types';
+import type { CommitmentsSummary, EnrichedCommitment } from '@/lib/finance/commitmentKinds';
 import type { FamilyVaultSnapshot } from '@/lib/family/types';
 import type { WarRoomSnapshot } from '@/lib/planner/types';
 import type { MonitoringAlert, MonitoringSnapshot } from '@/lib/monitoring/monitor';
 import GymPanel from './GymPanel';
 import FinancePanel from './FinancePanel';
-import CareerPanel from './CareerPanel';
+import MoneySnapshotPanel from './MoneySnapshotPanel';
 import GuidePanel from './GuidePanel';
 import FamilyPanel from './FamilyPanel';
 import PlannerPanel from './PlannerPanel';
@@ -26,7 +27,7 @@ export default function DashboardShell() {
   const [gym, setGym] = useState<GymData | null>(null);
   const [gymError, setGymError] = useState<string | null>(null);
   const [finance, setFinance] = useState<FinanceData | null>(null);
-  const [career, setCareer] = useState<CareerData | null>(null);
+  const [commitments, setCommitments] = useState<{ items: EnrichedCommitment[]; summary: CommitmentsSummary } | null>(null);
   const [memory, setMemory] = useState<MemoryEntry[]>([]);
   const [family, setFamily] = useState<FamilyVaultSnapshot | null>(null);
   const [planner, setPlanner] = useState<WarRoomSnapshot | null>(null);
@@ -58,10 +59,10 @@ export default function DashboardShell() {
   };
 
   const fetchData = async () => {
-    const [gRes, fRes, cRes, mRes, famRes, planRes] = await Promise.all([
+    const [gRes, fRes, commitRes, mRes, famRes, planRes] = await Promise.all([
       fetch('/api/gym').catch(() => null),
       fetch('/api/finance').catch(() => null),
-      fetch('/api/career').catch(() => null),
+      fetch('/api/finance/commitments').catch(() => null),
       fetch('/api/guide').catch(() => null),
       fetch('/api/family').catch(() => null),
       fetch('/api/planner').catch(() => null),
@@ -76,7 +77,7 @@ export default function DashboardShell() {
     }
 
     if (fRes?.ok) setFinance(await fRes.json());
-    if (cRes?.ok) setCareer(await cRes.json());
+    if (commitRes?.ok) setCommitments(await commitRes.json());
     if (mRes?.ok) setMemory(await mRes.json());
     if (famRes?.ok) setFamily(await famRes.json());
     if (planRes?.ok) setPlanner(await planRes.json());
@@ -848,7 +849,7 @@ export default function DashboardShell() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
             <PlannerPanel data={planner} loading={loadingInitial} />
             <GymPanel data={gym} loading={loadingInitial} error={gymError} />
-            <CareerPanel data={career} loading={loadingInitial} onUpdate={setCareer} />
+            <MoneySnapshotPanel finance={finance} commitments={commitments} loading={loadingInitial} />
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>

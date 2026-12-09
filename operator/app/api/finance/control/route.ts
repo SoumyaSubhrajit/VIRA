@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { controlDb, dailyFinance, reviewTransaction, saveFinancePreferences } from '@/lib/finance/control';
+import { saveFoldCategoryOverride } from '@/lib/finance/foldCategorizer';
 import { getFinanceHistoryTransactions, getFinanceMonthSummaries } from '@/lib/finance/db';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,7 +17,7 @@ export async function POST(request:NextRequest) {
   try {
     const body=await request.json();
     await getFinanceMonthSummaries();
-    if(body.action==='review') await reviewTransaction(body);
+    if(body.action==='review') { if(body.provider==='fold') await saveFoldCategoryOverride(body); else await reviewTransaction(body); }
     else if(body.action==='preferences') await saveFinancePreferences(body);
     else if(body.action==='report') {
       if(!process.env.OPENAI_API_KEY || !process.env.OPENAI_FINANCE_MODEL) return NextResponse.json({error:'Set OPENAI_API_KEY and OPENAI_FINANCE_MODEL on the server first.'},{status:503});
