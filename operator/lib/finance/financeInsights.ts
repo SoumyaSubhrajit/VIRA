@@ -1,4 +1,5 @@
 import { getSchedulerDb } from '@/lib/scheduler/db';
+import { financeAiConfigured, generateFinanceText } from './llm';
 
 let initialized: Promise<void> | null = null;
 
@@ -40,41 +41,26 @@ async function generateBullets(
     }
   }
 
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return [];
+  if (!financeAiConfigured()) return [];
+
+  const system = `You write crisp 3-bullet ${scopeLabel} personal spending takeaways (INR ₹). Keep each bullet under 18 words, factual, practical, zero fluff or shame. Return valid JSON: { "bullets": ["...", "...", "..."] }.`;
 
   try {
-    const model = process.env.OPENAI_FINANCE_MODEL || 'gpt-4o-mini';
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      signal: AbortSignal.timeout(15_000),
-      body: JSON.stringify({
-        model,
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: `You write crisp 3-bullet ${scopeLabel} personal spending takeaways (INR ₹). Keep each bullet under 18 words, factual, practical, zero fluff or shame. Return valid JSON: { "bullets": ["...", "...", "..."] }.`,
-          },
-          {
-            role: 'user',
-            content: JSON.stringify(promptPayload),
-          },
-        ],
-      }),
+    const { text: content } = await generateFinanceText({
+      system,
+      user: JSON.stringify(promptPayload),
+      json: true,
+      temperature: 0.2,
+      maxOutputTokens: 600,
+      timeoutMs: 15_000,
     });
 
-    if (!response.ok) return [];
-    const data = (await response.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const content = data.choices?.[0]?.message?.content;
-    if (!content) return [];
-
-    const parsed = JSON.parse(content) as { bullets?: string[] };
+    const cleaned = content
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    const parsed = JSON.parse(cleaned) as { bullets?: string[] };
     const bullets = (parsed.bullets ?? [])
       .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
       .slice(0, 3);

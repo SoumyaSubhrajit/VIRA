@@ -340,11 +340,12 @@ export async function buildGymEmailPayload(
 
   const exerciseRows: ViraMailRowItem[] = snapshot.todayTemplate.exercises.map((exercise, index) => {
     const performance = performances.get(exercise.name.toLowerCase());
+    const hint = snapshot.exerciseHints?.[exercise.id];
     const setLine = performance?.sets.map((set) => `${set.weightKg}kg × ${set.reps} @RIR${set.rir}`).join(' · ') ?? 'No prior working-set record';
     return {
       label: `${String(index + 1).padStart(2, '0')}. ${exercise.name}`,
       detail: `${exercise.muscleGroup} · ${exercise.targetSets} × ${exercise.minReps}-${exercise.maxReps} reps · ${exercise.restSeconds}s rest`,
-      accentText: `${performance?.label ?? 'Last'}: ${setLine}`,
+      accentText: `${performance?.label ?? 'Last'}: ${setLine}${hint ? ` · Target: ${hint.hint}` : ''}`,
     };
   });
 

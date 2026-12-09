@@ -6,13 +6,13 @@ Set a daily **outflow** limit and daily Gmail time (Asia/Kolkata). Default time 
 
 Current records come from imported statements/email alerts, not live Google Pay or bank access. Missing records do not mean zero spending. Transfers are included in outflow and incoming transfers are not necessarily income.
 
-## Optional OpenAI reports
+## AI reports and categorisation
 
-Configure `OPENAI_API_KEY` and `OPENAI_FINANCE_MODEL` in the server's ignored `.env.local`, using a Responses API-compatible model available to your API project, then restart the server. API billing is separate from a ChatGPT subscription. Never commit credentials.
+Finance AI prefers OpenAI when `OPENAI_API_KEY` is present and automatically retries with the existing `GEMINI_API_KEY` if that request fails. If only Gemini is configured, it is used directly. Optionally set `OPENAI_FINANCE_MODEL` (default `gpt-4o-mini`) or `GEMINI_FINANCE_MODEL` (default `gemini-2.0-flash`) to choose a different model. Add the key to the server's ignored `.env.local` and restart. API billing is separate from any chat subscription. Never commit credentials.
 
 For Android capture, generate a separate token with `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`, save it as `VIRA_DEVICE_TOKEN` in `.env.local`, and enter the same token in VIRA Capture. The device endpoint accepts only that bearer token and saves normalized amount, direction, merchant, timestamp and `device` source; it does not accept full notification text.
 
-Press Generate monthly AI report to explicitly send only amounts, direction, categories, category sources and your purpose notes to the OpenAI Responses API (`store: false`). No PDF, account details or UPI references are included. Do not put secrets in purpose notes. Reports are persisted locally, are not guaranteed accurate, and should be regenerated after changes. No automatic AI calls run in the background.
+Press Generate monthly AI report to explicitly send only amounts, direction, categories, category sources and your purpose notes to the configured provider. OpenAI report requests use the Responses API with `store: false`; classification uses Chat Completions JSON mode; Gemini requests use the stateless generateContent API. No PDF, account details or UPI references are included. Do not put secrets in purpose notes. Reports are persisted locally, are not guaranteed accurate, and should be regenerated after changes. AI calls are user-triggered, not scheduled.
 
 ## Verification
 

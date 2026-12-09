@@ -29,8 +29,8 @@ export default function FinanceControls({month,editing,onClose,onSaved,refreshKe
     <p>Recipient: soumyasubhrajit@gmail.com · The app and scheduler must be running. Latest email: {data?.delivery?`${data.delivery.day} — ${data.delivery.status}`:'not sent yet'}. {data?.delivery?.error}</p>
     <hr/>
     <h3>AI monthly spending review</h3>
-    <p>On request, sends amounts, categories, confidence labels and your purpose notes to OpenAI. No PDF, account details or UPI references are sent. Reports are suggestions, not facts about your motives.</p>
-    {!data?.aiConfigured && <p>Not connected: configure OPENAI_API_KEY and OPENAI_FINANCE_MODEL on the server to enable reports.</p>}
+    <p>On request, sends amounts, categories, confidence labels and your purpose notes to the configured AI provider (OpenAI or Google Gemini). No PDF, account details or UPI references are sent. Reports are suggestions, not facts about your motives.</p>
+    {!data?.aiConfigured && <p>Not connected: add GEMINI_API_KEY (already used by VIRA) or OPENAI_API_KEY on the server to enable reports.</p>}
     <button disabled={busy||!data?.aiConfigured||!month} onClick={()=>void save({action:'report',month})}>{busy?'Working…':'Generate monthly AI report'}</button>
     {data?.report && <><p>Saved report: {new Date(data.report.createdAt).toLocaleString()}. Regenerate after changing your ledger.</p><div className={styles.report}>{data.report.report}</div></>}
     {message && <p role="status">{message}</p>}

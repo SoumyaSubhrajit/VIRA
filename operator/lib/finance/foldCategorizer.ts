@@ -2,6 +2,7 @@ import { getSchedulerDb } from '@/lib/scheduler/db';
 import { scrubSensitiveFinanceText } from '@/lib/security/crypto';
 import type { FoldTransaction } from './foldClient';
 import { ALLOWED_FOLD_CATEGORIES } from './foldCategories';
+import { financeAiConfigured, generateFinanceText } from './llm';
 
 export const ALLOWED_CATEGORIES = ALLOWED_FOLD_CATEGORIES;
 
@@ -128,9 +129,8 @@ export async function classifyUntaggedFoldTransactions(
     pending.push(tx);
   }
 
-  // 2. Classify uncached untagged transactions in one batch via OpenAI
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (pending.length === 0 || !apiKey) return result;
+  // 2. Classify uncached untagged transactions in one batch via the configured finance model.
+  if (pending.length === 0 || !financeAiConfigured()) return result;
 
   const batch = pending.slice(0, 60);
   const items = batch.map((tx) => ({
@@ -140,47 +140,27 @@ export async function classifyUntaggedFoldTransactions(
     amount: Math.round(tx.effective_amount || tx.amount),
   }));
 
-  try {
-    const model = process.env.OPENAI_FINANCE_MODEL || 'gpt-4o-mini';
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      signal: AbortSignal.timeout(25_000),
-      body: JSON.stringify({
-        model,
-        temperature: 0.1,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: `You categorize Indian UPI & bank debit transactions.
+  const system = `You categorize Indian UPI & bank debit transactions.
 Choose strictly ONE category per transaction from: ${ALLOWED_CATEGORIES.join(', ')}.
 Use "Transfers & P2P" when narration looks like a personal name/P2P UPI transfer (e.g. person names, family, friends).
-Return valid JSON: { "classifications": { "<id>": "<Category>" } }.`,
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({ transactions: items }),
-          },
-        ],
-      }),
+Return valid JSON: { "classifications": { "<id>": "<Category>" } }.`;
+
+  try {
+    const { text: content } = await generateFinanceText({
+      system,
+      user: JSON.stringify({ transactions: items }),
+      json: true,
+      temperature: 0.1,
+      maxOutputTokens: 2500,
+      timeoutMs: 25_000,
     });
 
-    if (!response.ok) {
-      console.error('[foldCategorizer] OpenAI HTTP error:', response.status);
-      return result;
-    }
-
-    const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) return result;
-
-    const parsed = JSON.parse(content) as { classifications?: Record<string, string> };
+    const cleaned = content
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    const parsed = JSON.parse(cleaned) as { classifications?: Record<string, string> };
     const map = parsed.classifications ?? {};
     const now = new Date().toISOString();
 

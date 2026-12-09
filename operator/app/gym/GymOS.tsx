@@ -1083,8 +1083,8 @@ export default function GymOS() {
                     </div>
                     <p className="text-[11px] text-muted-foreground">
                       Delivery requires the app scheduler or an external cron hitting{' '}
-                      <code className="rounded bg-muted px-1 py-0.5">/api/cron/tick</code> every
-                      minute. Test first, then trust it.
+                      <code className="rounded bg-muted px-1 py-0.5">/api/cron/tick</code> every 5
+                      minutes. Test first, then trust it.
                     </p>
                   </div>
                 )}

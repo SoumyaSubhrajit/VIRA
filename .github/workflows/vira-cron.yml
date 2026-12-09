@@ -1,0 +1,32 @@
+name: VIRA reminder tick
+
+on:
+  schedule:
+    # Every 5 minutes. The dispatcher catches up any slot still in its window.
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: vira-reminder-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Call /api/cron/tick
+        env:
+          VIRA_CRON_URL: ${{ secrets.VIRA_CRON_URL }}
+          VIRA_CRON_SECRET: ${{ secrets.VIRA_CRON_SECRET }}
+        run: |
+          if [ -z "$VIRA_CRON_URL" ] || [ -z "$VIRA_CRON_SECRET" ]; then
+            echo "Set the VIRA_CRON_URL and VIRA_CRON_SECRET repository secrets first."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 45 \
+            --request POST \
+            --header "Authorization: Bearer $VIRA_CRON_SECRET" \
+            --header "Content-Type: application/json" \
+            --data '{}' \
+            "${VIRA_CRON_URL%/}/api/cron/tick?background=1"

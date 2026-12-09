@@ -95,9 +95,25 @@ async function main() {
   const sundayDate = new Date(base.getTime() + 2 * 86_400_000).toISOString().slice(0, 10);
   assert.equal((await gymDb.getGymOsSnapshot(sundayDate)).profile.trainingStartTime, '21:00');
 
+  // Logging a set before pressing Start must still start the session timer.
+  const autoExercise = oneDay.todayTemplate.exercises[0];
+  await gymDb.applyGymAction({
+    action: 'log_set', date: oneDayDate, exerciseId: autoExercise.id,
+    weightKg: 20, reps: 12, rir: 2, pain: 0,
+  });
+  const autoStarted = await gymDb.getGymOsSnapshot(oneDayDate);
+  assert.equal(autoStarted.todaySession.status, 'in_progress');
+  assert(autoStarted.todaySession.startedAt);
+  await gymDb.applyGymAction({
+    action: 'finish_session', date: oneDayDate, durationMinutes: 42, postPain: 0, postFatigue: 3,
+  });
+  const finished = await gymDb.getGymOsSnapshot(oneDayDate);
+  assert.equal(finished.todaySession.status, 'completed');
+  assert.equal(finished.todaySession.durationMinutes, 42);
+
   await store.saveGymReminderSettings({ enabled: false, recipientEmail: 'soumyasubhrajit@gmail.com' });
   assert.equal((await reminders.dispatchGymReminders(new Date(`${date}T15:25:00.000Z`))).status, 'disabled');
-  console.log('PASS: six-stage IST schedule, Timed Agenda task, live-set checkpoint, delivery deduplication, and pause control.');
+  console.log('PASS: six-stage IST schedule, auto session start, Timed Agenda task, live-set checkpoint, delivery deduplication, and pause control.');
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

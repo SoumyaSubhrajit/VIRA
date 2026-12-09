@@ -34,6 +34,32 @@ async function main(){
   assert.equal((await email.dispatchFinanceEmail(new Date('2026-09-08T10:00:00Z'))).status,'not-due');
   assert.equal((await email.dispatchFinanceEmail(new Date('2026-09-08T16:00:00Z'))).status,'sent');
   assert.equal((await email.dispatchFinanceEmail(new Date('2026-09-08T16:01:00Z'))).status,'already-sent');assert.equal(sends,1);
-  console.log('PASS: category suggestions, merchant rules, per-payment purposes, confirmed overrides, fold category overrides, preserved totals, validation, IST boundary, email timing and deduplication.');
+
+  // Finance AI must fall back to Gemini when the preferred OpenAI call fails.
+  const llm=require('../lib/finance/llm.ts');
+  const realFetch=global.fetch, realOpenAi=process.env.OPENAI_API_KEY, realGemini=process.env.GEMINI_API_KEY;
+  const calls=[];
+  process.env.OPENAI_API_KEY='sk-test-openai-key-1234567890';
+  process.env.GEMINI_API_KEY='AIza-test-gemini-key-1234567890';
+  global.fetch=async (url)=>{
+    calls.push(String(url));
+    if(String(url).includes('api.openai.com')){
+      return new Response(JSON.stringify({error:{message:'quota exceeded'}}),{status:429,headers:{'content-type':'application/json'}});
+    }
+    return new Response(JSON.stringify({candidates:[{content:{parts:[{text:'{"ok":true}'}]}}]}),{status:200,headers:{'content-type':'application/json'}});
+  };
+  try {
+    const result=await llm.generateFinanceText({system:'Return JSON.',user:'{}',json:true});
+    assert.equal(result.provider,'gemini');
+    assert.equal(result.text,'{"ok":true}');
+    assert(calls.some((url)=>url.includes('api.openai.com')));
+    assert(calls.some((url)=>url.includes('generativelanguage.googleapis.com')));
+  } finally {
+    global.fetch=realFetch;
+    if(realOpenAi===undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY=realOpenAi;
+    if(realGemini===undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY=realGemini;
+  }
+
+  console.log('PASS: category suggestions, merchant rules, per-payment purposes, confirmed overrides, fold category overrides, preserved totals, validation, IST boundary, email timing, deduplication and AI provider fallback.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

@@ -953,6 +953,10 @@ export async function applyGymAction(body: Record<string, unknown>): Promise<Gym
     const next = await database.prepare('SELECT COALESCE(MAX(set_number),0)+1 AS next FROM gym_set_logs WHERE session_id=? AND lower(exercise_name)=lower(?)').get<{ next: number }>(sessionId, exerciseName) as { next: number };
     await database.prepare(`INSERT INTO gym_set_logs(id,session_id,template_exercise_id,exercise_name,set_number,weight_kg,reps,rir,pain,warmup,notes,logged_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(crypto.randomUUID(), sessionId, exerciseId, exerciseName, next.next, weight, reps, rir, pain, body.warmup ? 1 : 0, String(body.notes ?? '').slice(0, 500), now);
+    // Logging the first working set is the real start signal, even if the
+    // user skipped the Start button on the phone.
+    await database.prepare("UPDATE gym_sessions SET status='in_progress',started_at=COALESCE(started_at,?),updated_at=? WHERE id=? AND status='planned'")
+      .run(now, now, sessionId);
   } else if (action === 'delete_set') {
     if (typeof body.setId !== 'string') throw new Error('Set ID is required.');
     await database.prepare('DELETE FROM gym_set_logs WHERE id=? AND session_id IN (SELECT id FROM gym_sessions WHERE user_id=?)').run(body.setId, USER_ID);

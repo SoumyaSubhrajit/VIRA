@@ -24,11 +24,11 @@ A personal tactical dashboard built with Next.js, Tailwind CSS, Recharts, SQLite
    ```bash
    npm run dev
    ```
-Open [http://localhost:3100](http://localhost:3100)
+Open [http://localhost:3000](http://localhost:3000)
 
 ## Gym OS
 
-Open [http://localhost:3100/gym](http://localhost:3100/gym). The Gym OS provides:
+Open [http://localhost:3000/gym](http://localhost:3000/gym). The Gym OS provides:
 
 - A Monday-to-Saturday Legs / Chest / Back / Shoulders / Chest / Back plan with Sunday recovery.
 - A draggable weekly command rail: drag any workout day onto another to swap their assignments; swaps persist by date and can be changed again later.
@@ -40,11 +40,23 @@ Open [http://localhost:3100/gym](http://localhost:3100/gym). The Gym OS provides
 
 SQLite/Turso is the source of truth after the one-time workbook migration. Future Gym OS changes do not modify the Excel file.
 
-For the current 9:00–10:30 PM training window, emails run at 8:30 PM, 8:55 PM, 9:15 PM, 9:45 PM, 10:15 PM, and 10:30 PM in Asia/Kolkata. Each email includes muscle focus, the complete exercise prescription, previous or current working sets, live completion progress, and the next action. In production, an external cron service calls `/api/cron/tick` every minute; no permanently running Node process is required.
+For the configured training window (Asia/Kolkata), the six emails run 30 minutes before, 5 minutes before, at three checkpoints through the session, and at the scheduled finish. Each email includes muscle focus, the complete exercise prescription, previous working sets, progression targets, live completion progress, and the next action. Reminder times come from the profile, not a hardcoded evening slot.
+
+### Reminder tick reliability
+
+The sequence needs a tick every 5 minutes during the workout window. Vercel Hobby's built-in cron runs only once per day, so it cannot drive the six-stage sequence by itself. Pick one:
+
+1. **Inngest (already wired):** create an Inngest Cloud app, add `INNGEST_EVENT_KEY` and `INNGEST_SIGNING_KEY` to the Vercel project, redeploy, and confirm `/api/inngest` reports `function_count: 4`. The `vira-unified-cron-tick` function calls the gym, finance, family, planner and WhatsApp dispatchers every 5 minutes in Asia/Kolkata. For local runs, set `INNGEST_DEV=1` and start `npx inngest-cli@latest dev -u http://localhost:3000/api/inngest`.
+2. **Vercel Pro:** change the `vercel.json` cron to `* * * * *` (or `*/5 * * * *`) and deploy.
+3. **GitHub Actions (included):** add repository secrets `VIRA_CRON_URL` (for example `https://vira-two-tau.vercel.app`) and `VIRA_CRON_SECRET` (the same value as `SCHEDULER_SECRET`). `.github/workflows/vira-cron.yml` calls the tick every 5 minutes. GitHub's scheduler can be delayed, so treat this as a fallback.
+4. **External cron service:** POST to `https://your-app/api/cron/tick?background=1` every 5 minutes with `Authorization: Bearer <SCHEDULER_SECRET>`.
+5. **Local:** run `npm run scheduler` beside the app.
+
+Five-minute ticks are enough because the dispatcher catches up every slot still inside its window. A window missed completely is not backfilled. Check the **Plan & Email** timeline for sent/scheduled status and use **Send Test** before trusting a new deployment.
 
 ## Daily Command scheduler
 
-Open [http://localhost:3100/scheduler](http://localhost:3100/scheduler) to create timed tasks and choose the identity to use for each one:
+Open [http://localhost:3000/scheduler](http://localhost:3000/scheduler) to create timed tasks and choose the identity to use for each one:
 
 - **Home Self** — warmth and presence for family and close relationships.
 - **Builder** — focused execution for career, goals, and achievement.
@@ -67,7 +79,7 @@ Task times use explicit 12-hour hour/minute/AM-PM controls while the database st
 
 Finish entering a day's tasks, then select **Lock plan + hourly emails**. While that day is locked, VIRA sends a duplicate-safe email every hour inside the configured window. The window may cross midnight (for example, 3:00 AM through 2:00 AM the following day). Every email includes a completion percentage, visual progress bar, complete task timeline, remaining work, current/next objective, operating mode, and review questions. Once every task is complete, one final 100% email is sent and further hourly messages stop.
 
-The reminder email address and focus window are configured from the scheduler page. In production, call `POST /api/cron/tick` once per minute with `Authorization: Bearer <SCHEDULER_SECRET>`. Call `POST /api/finance/import` once daily with the same header.
+The reminder email address and focus window are configured from the scheduler page. In production, call `POST /api/cron/tick` every 5 minutes with `Authorization: Bearer <SCHEDULER_SECRET>`. Call `POST /api/finance/import` once daily with the same header.
 
 ## Google Calendar, Tasks, and Gmail
 
@@ -84,13 +96,13 @@ One-time Google Cloud setup:
 2. Enable **Google Calendar API**, **Google Tasks API**, and **Gmail API**.
 3. Configure the OAuth consent screen. While the app is in testing, add `soumyasubhrajit@gmail.com` as a test user.
 4. Create an OAuth client with application type **Web application**.
-5. Add this authorized redirect URI exactly: `http://localhost:3100/api/google/callback`.
+5. Add this authorized redirect URI exactly: `http://localhost:3000/api/google/callback`.
 6. Add the generated values to `.env.local`:
 
 ```text
 GOOGLE_CLIENT_ID=your_client_id.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=your_client_secret
-GOOGLE_REDIRECT_URI=http://localhost:3100/api/google/callback
+GOOGLE_REDIRECT_URI=http://localhost:3000/api/google/callback
 GOOGLE_ACCOUNT_EMAIL=soumyasubhrajit@gmail.com
 ```
 
