@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { addCareerTask } from '@/lib/careerRoadmap';
 import {
   getTechRadar,
@@ -11,8 +11,18 @@ export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
-    const data = await getTechRadar(true);
-    return NextResponse.json(data);
+    const cached = await getTechRadar(false);
+    if (cached.items.length === 0) {
+      const fresh = await refreshTechRadar();
+      return NextResponse.json({ ...fresh, refreshingInBackground: false });
+    }
+    if (cached.stale) {
+      after(async () => {
+        await refreshTechRadar().catch(() => null);
+      });
+      return NextResponse.json({ ...cached, refreshingInBackground: true });
+    }
+    return NextResponse.json({ ...cached, refreshingInBackground: false });
   } catch (error) {
     console.error('[api/radar GET]', error);
     return NextResponse.json(

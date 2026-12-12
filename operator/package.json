@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "scheduler": "node --env-file=.env.local scheduler.js",
-    "test": "node tests/mail-reliability.cjs && node tests/finance-control.cjs && node tests/gym-reminders.cjs && node tests/audit-fixes.cjs",
+    "test": "node tests/mail-reliability.cjs && node tests/finance-control.cjs && node tests/gym-reminders.cjs && node tests/audit-fixes.cjs && node tests/radar-sources.cjs && node tests/career-job-radar.cjs",
     "test:gym-reminders": "node tests/gym-reminders.cjs"
   },
   "dependencies": {

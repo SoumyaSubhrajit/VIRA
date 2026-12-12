@@ -3,6 +3,7 @@ import { dispatchFinanceEmail } from '@/lib/finance/email';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
 import { runMonitoringTick } from '@/lib/monitoring/monitor';
 import { runSecondBrainAnalysis } from '@/lib/planner/ai';
+import { refreshTechRadar } from '@/lib/radar/techRadar';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
 import { refreshMarketIntel } from '@/lib/vira/market';
 import { dispatchScheduledWhatsAppBriefings } from '@/lib/whatsapp/notify';
@@ -43,16 +44,17 @@ export const viraMarketScanJob = inngest.createFunction(
     id: 'vira-market-intel-scan',
     triggers: [
       { event: 'vira/market.scan' },
-      { cron: 'TZ=Asia/Kolkata 15 7 * * *' },
+      { cron: 'TZ=Asia/Kolkata 15 7,12,17,22 * * *' },
     ],
   },
   async ({ step }) => {
-    const items = await step.run('scan-hiring-and-market', async () => {
-      return await refreshMarketIntel(true);
+    const [items, radar] = await step.run('scan-hiring-startups-and-radar', async () => {
+      return await Promise.all([refreshMarketIntel(true), refreshTechRadar()]);
     });
     return {
       ok: true,
       count: items.length,
+      radarCount: radar.items.length,
       topHiring: items.filter((i) => i.kind === 'hiring').slice(0, 3).map((i) => i.title),
     };
   },

@@ -1,5 +1,10 @@
 import { callOpenAIJson } from '@/lib/ai/openai';
 import { istTodayKey } from '@/lib/planner/db';
+import {
+  fetchHackerNewsSignals,
+  fetchRedditSignals,
+  fetchYCombinatorBatches,
+} from '@/lib/radar/sources';
 import { getViraProfile, listMarketIntel, replaceMarketIntelForDate } from './memory';
 import type { MarketIntelItem, MarketIntelKind } from './types';
 
@@ -94,51 +99,33 @@ async function fetchGreenhouseHiring(): Promise<RawMarketSignal[]> {
   return results;
 }
 
-async function fetchHnMarketAndStartups(): Promise<RawMarketSignal[]> {
-  try {
-    const [topRes, showRes] = await Promise.all([
-      fetch('https://hacker-news.firebaseio.com/v0/topstories.json', { signal: AbortSignal.timeout(6000) }),
-      fetch('https://hacker-news.firebaseio.com/v0/showstories.json', { signal: AbortSignal.timeout(6000) }),
-    ]);
-    const topIds = topRes.ok ? ((await topRes.json()) as number[]).slice(0, 12) : [];
-    const showIds = showRes.ok ? ((await showRes.json()) as number[]).slice(0, 8) : [];
-    const allIds = [...new Set([...topIds, ...showIds])];
+const MARKET_STALE_HOURS = 4;
 
-    const stories = await Promise.all(
-      allIds.map(async (id) => {
-        try {
-          const r = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, {
-            signal: AbortSignal.timeout(4000),
-          });
-          if (!r.ok) return null;
-          return (await r.json()) as { id: number; title?: string; url?: string; score?: number };
-        } catch {
-          return null;
-        }
-      }),
-    );
+async function fetchStartupAndCommunitySignals(): Promise<RawMarketSignal[]> {
+  const [hn, yc, reddit] = await Promise.all([
+    fetchHackerNewsSignals(),
+    fetchYCombinatorBatches(),
+    fetchRedditSignals(),
+  ]);
 
-    return stories
-      .filter((s): s is { id: number; title: string; url?: string; score?: number } => Boolean(s?.title))
-      .map((s) => {
-        const lower = s.title.toLowerCase();
-        const hintKind: MarketIntelKind =
-          /ipo|public|acqui|valuation|funding|billion|series|layoff|hiring/i.test(lower)
-            ? 'public_market'
-            : lower.startsWith('show hn') || /yc|launch|agent|workflow|startup/i.test(lower)
-              ? 'startup_idea'
-              : 'blind_spot';
-        return {
-          hintKind,
-          title: s.title,
-          companyOrSource: 'Hacker News',
-          url: s.url || `https://news.ycombinator.com/item?id=${s.id}`,
-          snippet: `HN score ${s.score ?? 0}`,
-        };
-      });
-  } catch {
-    return [];
-  }
+  const toKind = (title: string, source: string): MarketIntelKind => {
+    const lower = title.toLowerCase();
+    if (/ipo|public|acqui|valuation|funding|billion|series|layoff|hiring/i.test(lower)) {
+      return 'public_market';
+    }
+    if (source === 'Y Combinator' || source.startsWith('Launch') || source.startsWith('Reddit r/S') || /show hn|yc|launch|agent|workflow|startup/i.test(lower)) {
+      return 'startup_idea';
+    }
+    return 'blind_spot';
+  };
+
+  return [...yc.signals.slice(0, 6), ...reddit.slice(0, 6), ...hn.slice(0, 10)].map((s) => ({
+    hintKind: toKind(s.title, s.source),
+    title: s.title,
+    companyOrSource: s.source,
+    url: s.url,
+    snippet: `${s.metric} · ${s.description}`.slice(0, 220),
+  }));
 }
 
 export async function refreshMarketIntel(force = false): Promise<MarketIntelItem[]> {
@@ -146,29 +133,48 @@ export async function refreshMarketIntel(force = false): Promise<MarketIntelItem
   if (!force) {
     const existing = await listMarketIntel(20);
     const todayItems = existing.filter((i) => i.fetchedDate === today);
-    if (todayItems.length > 0) return todayItems;
+    const latestMs = Math.max(0, ...todayItems.map((i) => new Date(i.createdAt).getTime() || 0));
+    const freshEnough = todayItems.length > 0 && Date.now() - latestMs < MARKET_STALE_HOURS * 3_600_000;
+    if (freshEnough) return todayItems;
   }
 
-  const [profile, remotive, greenhouse, hn] = await Promise.all([
+  const [profile, remotive, greenhouse, startupCommunity] = await Promise.all([
     getViraProfile(),
     fetchRemotiveJobs(),
     fetchGreenhouseHiring(),
-    fetchHnMarketAndStartups(),
+    fetchStartupAndCommunitySignals(),
   ]);
 
-  const rawSignals = [...greenhouse, ...remotive, ...hn].slice(0, 32);
+  const rawSignals = [...greenhouse.slice(0, 6), ...remotive.slice(0, 6), ...startupCommunity].slice(0, 34);
   if (rawSignals.length === 0) {
     return listMarketIntel(20);
   }
 
   if (!process.env.OPENAI_API_KEY) {
-    const fallback = rawSignals.slice(0, 10).map((s) => ({
+    const byKind = new Map<MarketIntelKind, RawMarketSignal[]>();
+    for (const s of rawSignals) {
+      const arr = byKind.get(s.hintKind) ?? [];
+      arr.push(s);
+      byKind.set(s.hintKind, arr);
+    }
+    const balanced: RawMarketSignal[] = [];
+    const kinds: MarketIntelKind[] = ['startup_idea', 'hiring', 'public_market', 'blind_spot'];
+    for (let i = 0; balanced.length < 14 && i < 6; i++) {
+      for (const k of kinds) {
+        const pick = byKind.get(k)?.[i];
+        if (pick) balanced.push(pick);
+      }
+    }
+    const fallback = balanced.slice(0, 14).map((s) => ({
       kind: s.hintKind,
       title: s.title,
       companyOrSource: s.companyOrSource,
       url: s.url,
       summary: s.snippet,
-      whyItMattersForYou: `Matches your ${profile.targetRoles} trajectory.`,
+      whyItMattersForYou:
+        s.hintKind === 'startup_idea'
+          ? `Startup signal from ${s.companyOrSource} — evaluate the wedge or tech stack.`
+          : `Matches your ${profile.targetRoles} trajectory.`,
     }));
     await replaceMarketIntelForDate(today, fallback);
     return listMarketIntel(20);

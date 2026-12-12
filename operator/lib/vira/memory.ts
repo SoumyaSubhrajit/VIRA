@@ -462,15 +462,15 @@ export async function replaceMarketIntelForDate(
   await ensureInitialized();
   const db = await getSchedulerDb();
   const now = new Date().toISOString();
-  await db.prepare('DELETE FROM vira_market_intel WHERE fetched_date = ?').run(date);
-  for (const item of items) {
-    await db
-      .prepare(`
-        INSERT INTO vira_market_intel (
-          id, kind, title, company_or_source, url, summary, why_it_matters, fetched_date, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
+  const writeTx = db.transaction(async (tx) => {
+    await tx.prepare('DELETE FROM vira_market_intel WHERE fetched_date = ?').run(date);
+    const stmt = tx.prepare(`
+      INSERT INTO vira_market_intel (
+        id, kind, title, company_or_source, url, summary, why_it_matters, fetched_date, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const item of items) {
+      await stmt.run(
         crypto.randomUUID(),
         item.kind,
         item.title,
@@ -481,5 +481,7 @@ export async function replaceMarketIntelForDate(
         date,
         now,
       );
-  }
+    }
+  });
+  await writeTx();
 }

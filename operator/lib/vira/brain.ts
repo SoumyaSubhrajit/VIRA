@@ -7,6 +7,7 @@ import { renderViraEmail, renderViraLetterEmail } from '@/lib/mail/template';
 import { applyGymAction, getGymOsSnapshot } from '@/lib/gym/db';
 import { createJobApplication, getWarRoomSnapshot, istTodayKey } from '@/lib/planner/db';
 import { createTask } from '@/lib/scheduler/db';
+import { getLatestRadarReport } from '@/lib/radar/techRadar';
 import { refreshMarketIntel } from './market';
 import { getViraMoodReport } from './mood';
 import {
@@ -137,7 +138,7 @@ export async function chatWithVira(userMessage: string): Promise<{
   }
 
   const today = istTodayKey();
-  const [profile, memories, recentMsgs, gym, warRoom, roadmap, finance, familyRaw, market, mood] =
+  const [profile, memories, recentMsgs, gym, warRoom, roadmap, finance, familyRaw, market, radarReport, mood] =
     await Promise.all([
       getViraProfile(),
       listViraMemories(35),
@@ -148,6 +149,7 @@ export async function chatWithVira(userMessage: string): Promise<{
       getFinanceData('default-user').catch(() => null),
       buildFamilyAiContext().catch(() => '{}'),
       listMarketIntel(12),
+      getLatestRadarReport().catch(() => null),
       getViraMoodReport({ generateRewards: true }).catch(() => null),
     ]);
 
@@ -223,6 +225,14 @@ export async function chatWithVira(userMessage: string): Promise<{
       : null,
     familyVault: familyContext,
     marketIntel: market.slice(0, 10),
+    globalStartupReport: radarReport
+      ? {
+          siliconValleyShift: radarReport.siliconValleyShift,
+          industryBoom: radarReport.industryBoom,
+          localLlmBuilds: radarReport.localLlmBuilds,
+          whereYouStand: radarReport.whereYouStand,
+        }
+      : null,
     viraEmotionalState: mood,
   };
 

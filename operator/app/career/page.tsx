@@ -11,6 +11,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
+import { JobRadarTab } from '@/components/career/JobRadarTab';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -140,6 +141,32 @@ export default function CareerPage() {
     }
   }
 
+  async function handleAddPrepTaskToRoadmap(title: string, criteria: string) {
+    if (!activeStage || busy) return;
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/career/roadmap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'add_task',
+          stageId: activeStage.id,
+          title,
+          criteria,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not add prep task');
+      setData(json.snapshot);
+      setTab('roadmap');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to add prep task');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleImportText() {
     if (!pasteText.trim() || busy) return;
     setBusy(true);
@@ -253,7 +280,9 @@ export default function CareerPage() {
 
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList>
-            <TabsTrigger value="roadmap">Roadmap & Today</TabsTrigger>
+            <TabsTrigger value="roadmap">Roadmap &amp; Today</TabsTrigger>
+            <TabsTrigger value="jobs">Job Radar (12+ LPA)</TabsTrigger>
+            <TabsTrigger value="prep">12 LPA Prep Plan</TabsTrigger>
             <TabsTrigger value="upload">Upload Roadmap</TabsTrigger>
           </TabsList>
 
@@ -432,7 +461,20 @@ export default function CareerPage() {
             )}
           </TabsContent>
 
-          {/* ── TAB 2: UPLOAD / PASTE ROADMAP ─────────────────────────────── */}
+          {/* ── TAB 2: 12+ LPA JOB RADAR ──────────────────────────────────── */}
+          <TabsContent value="jobs" className="space-y-6">
+            <JobRadarTab initialView="jobs" />
+          </TabsContent>
+
+          {/* ── TAB 3: 12 LPA MICRO-PREP & TARGET COMPANIES ───────────────── */}
+          <TabsContent value="prep" className="space-y-6">
+            <JobRadarTab
+              initialView="prep"
+              onAddPrepToRoadmap={handleAddPrepTaskToRoadmap}
+            />
+          </TabsContent>
+
+          {/* ── TAB 4: UPLOAD / PASTE ROADMAP ─────────────────────────────── */}
           <TabsContent value="upload" className="space-y-6">
             <Card>
               <CardHeader>

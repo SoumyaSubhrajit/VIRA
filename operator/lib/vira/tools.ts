@@ -7,6 +7,7 @@ import { applyGymAction, getGymOsSnapshot } from '@/lib/gym/db';
 import { createJobApplication, getWarRoomSnapshot, istTodayKey } from '@/lib/planner/db';
 import { createTask } from '@/lib/scheduler/db';
 import { sendViraEmail } from './brain';
+import { getLatestRadarReport, refreshTechRadar } from '@/lib/radar/techRadar';
 import { refreshMarketIntel } from './market';
 import { listMarketIntel, updateViraProfile } from './memory';
 import { recallRelevantMemories, rememberSemanticFact } from './semanticMemory';
@@ -322,13 +323,16 @@ export function buildViraCoreTools(): ToolSet {
 
     scan_market_intel: tool({
       description:
-        'Scan live hiring boards, IPOs/public company news, startup launches, and blind-spot signals tailored to the user resume.',
+        'Scan live hiring boards, global sector startup scoreboard (Fintech, Insurance, B2B SaaS, E-commerce, etc.), Local LLM builds, and blind-spot signals.',
       inputSchema: z.object({
         forceRefresh: z.boolean().optional(),
       }),
       execute: async ({ forceRefresh }) => {
-        const items = forceRefresh ? await refreshMarketIntel(true) : await listMarketIntel(12);
-        return items.slice(0, 10);
+        const [items, radar] = await Promise.all([
+          forceRefresh ? refreshMarketIntel(true) : listMarketIntel(12),
+          forceRefresh ? refreshTechRadar().then((r) => r.report) : getLatestRadarReport(),
+        ]);
+        return { marketIntel: items.slice(0, 10), globalStartupReport: radar };
       },
     }),
   };

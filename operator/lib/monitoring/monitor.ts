@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { callOpenAI } from '@/lib/ai/openai';
+import { isCareerJobRadarStale, refreshCareerJobRadar } from '@/lib/career/jobRadar';
 import { getCareerRoadmap, type CareerLogEntry } from '@/lib/careerRoadmap';
 import { getFinanceData } from '@/lib/financeData';
 import { getGymOsSnapshot } from '@/lib/gym/db';
@@ -11,7 +12,7 @@ import {
 import { sendViraMail } from '@/lib/mail/deliver';
 import { adaptSubjectToMood, renderViraEmail, type ViraEmailInput } from '@/lib/mail/template';
 import { getWarRoomSnapshot } from '@/lib/planner/db';
-import { getTechRadar } from '@/lib/radar/techRadar';
+import { isTechRadarStale, refreshTechRadar } from '@/lib/radar/techRadar';
 import { getSchedulerDb, getTasksForDate } from '@/lib/scheduler/db';
 import { refreshMarketIntel } from '@/lib/vira/market';
 import { listMarketIntel } from '@/lib/vira/memory';
@@ -262,15 +263,17 @@ export async function runBackgroundIntelSweep(now = new Date()): Promise<{
   let alertsCreated = 0;
 
   try {
-    const db = await getSchedulerDb();
-    const radarMarker = await db
-      .get<{ fetched_date: string }>(
-        'SELECT fetched_date FROM tech_radar_items ORDER BY fetched_date DESC LIMIT 1',
-      )
-      .catch(() => undefined);
-    if (!radarMarker || radarMarker.fetched_date !== today) {
-      await getTechRadar(true);
+    if (await isTechRadarStale(4)) {
+      await refreshTechRadar();
       radarRefreshed = true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    if (await isCareerJobRadarStale(4)) {
+      await refreshCareerJobRadar();
     }
   } catch {
     // non-fatal
