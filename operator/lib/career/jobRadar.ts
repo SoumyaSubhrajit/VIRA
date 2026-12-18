@@ -16,6 +16,8 @@ export interface CareerJobListing {
   url: string;
   postedAt: string;
   isFresh48h: boolean;
+  postingTiming: string;
+  bestStrategy: string;
   matchScore: number;
   matchedSkills: string[];
   salaryHint: string;
@@ -157,7 +159,77 @@ const INDIA_OR_REMOTE_RE =
   /\b(india|bengaluru|bangalore|pune|hyderabad|chennai|gurgaon|gurugram|noida|delhi|mumbai|odisha|bhubaneswar|apac|asia|worldwide|anywhere|remote|global)\b/i;
 
 const NON_INDIA_LOCK_RE =
-  /\b(us[- ]only|united states|usa|u\.s\.|must reside in the us|work authorization in the us|canada|latam|emea|uk|united kingdom|ireland|spain|germany|france|poland|brazil|mexico|europe only)\b/i;
+  /\b(us[- ]only|us[- ]+remote|remote[- ]+us|united states|usa|u\.s\.|north america only|americas only|must reside in the us|work authorization in the us|canada|latam|emea|uk|united kingdom|ireland|israel|spain|germany|france|poland|brazil|mexico|europe only)\b/i;
+
+export type PostingTimingBucket = 'early_bird_24h' | 'fresh_48h' | 'this_week' | 'older';
+
+export function computePostingTiming(postedAt: string): {
+  bucket: PostingTimingBucket;
+  label: string;
+  isFresh48h: boolean;
+  scoreDelta: number;
+} {
+  const postedMs = Date.parse(postedAt);
+  if (!Number.isFinite(postedMs)) {
+    return { bucket: 'this_week', label: 'Recent posting', isFresh48h: false, scoreDelta: 0 };
+  }
+  const hoursOld = Math.max(0, (Date.now() - postedMs) / 3_600_000);
+  if (hoursOld <= 24) {
+    const h = Math.max(1, Math.round(hoursOld));
+    return {
+      bucket: 'early_bird_24h',
+      label: `Posted ${h}h ago · Early Bird (<24h)`,
+      isFresh48h: true,
+      scoreDelta: 14,
+    };
+  }
+  if (hoursOld <= 48) {
+    const h = Math.round(hoursOld);
+    return {
+      bucket: 'fresh_48h',
+      label: `Posted ${h}h ago · Fresh (<48h)`,
+      isFresh48h: true,
+      scoreDelta: 10,
+    };
+  }
+  const daysOld = Math.round(hoursOld / 24);
+  if (daysOld <= 7) {
+    return {
+      bucket: 'this_week',
+      label: `Posted ${daysOld}d ago · Active window`,
+      isFresh48h: false,
+      scoreDelta: 4,
+    };
+  }
+  return {
+    bucket: 'older',
+    label: `Posted ${daysOld}d ago`,
+    isFresh48h: false,
+    scoreDelta: daysOld > 14 ? -8 : 0,
+  };
+}
+
+export function analyzeBestStrategy(params: {
+  remoteType: CareerJobListing['remoteType'];
+  track: JobTrack;
+  timingBucket: PostingTimingBucket;
+  matchScore: number;
+}): string {
+  const trackLabel =
+    params.track === 'dotnet_fullstack'
+      ? '.NET Core + React Full-Stack'
+      : params.track === 'automation_sdet'
+        ? 'Playwright/Selenium + CI/CD'
+        : 'AI/Agentic Python + Backend';
+
+  if (params.timingBucket === 'early_bird_24h' || params.timingBucket === 'fresh_48h') {
+    return `Apply Fast (<48h wave): Submit tailored ${trackLabel} PDF immediately and DM 1 recruiter/engineer with your ~80% automation impact.`;
+  }
+  if (params.remoteType === 'India / Hybrid') {
+    return `Referral + ATS Match: Submit tailored ${trackLabel} PDF and message a Bengaluru/India team member before relying on portal queue.`;
+  }
+  return `Global Remote Pitch: Highlight async end-to-end ownership (${trackLabel}), GitHub/portfolio proof, and India/APAC overlap.`;
+}
 
 let initialized: Promise<void> | null = null;
 let inflightRefresh: Promise<CareerJobRadarPayload> | null = null;
@@ -230,8 +302,8 @@ function classifyAndScoreJob(
   if (EXCLUDE_SENIOR_RE.test(raw.title)) return null;
   if (EXCLUDE_NON_CODING_RE.test(raw.title)) return null;
   const locAndTitle = `${raw.title} ${raw.location}`;
-  if (NON_INDIA_LOCK_RE.test(locAndTitle) && !/\b(india|worldwide|anywhere|apac)\b/i.test(locAndTitle)) return null;
-  if (/\b(us[- ]only|united states only|usa only|work authorization in the us)\b/i.test(hay) && !/\b(india|worldwide|anywhere)\b/i.test(locAndTitle)) return null;
+  if (NON_INDIA_LOCK_RE.test(locAndTitle) && !/\b(india|worldwide|anywhere|apac|global)\b/i.test(locAndTitle)) return null;
+  if (/\b(us[- ]only|united states only|usa only|work authorization in the us)\b/i.test(hay) && !/\b(india|worldwide|anywhere|global)\b/i.test(locAndTitle)) return null;
   if (!INDIA_OR_REMOTE_RE.test(`${raw.location} ${raw.description}`)) return null;
 
   const matchedSkills: string[] = [];
@@ -296,9 +368,9 @@ function classifyAndScoreJob(
     }
   }
 
-  const postedMs = Date.parse(raw.postedAt);
-  const isFresh48h = Number.isFinite(postedMs) && Date.now() - postedMs <= 48 * 3_600_000;
-  if (isFresh48h) score += 10;
+  const timing = computePostingTiming(raw.postedAt || new Date().toISOString());
+  const isFresh48h = timing.isFresh48h;
+  score += timing.scoreDelta;
 
   const track: JobTrack = DOTNET_RE.test(hay)
     ? 'dotnet_fullstack'
@@ -314,6 +386,12 @@ function classifyAndScoreJob(
 
   const clampedScore = Math.min(99, Math.max(30, score));
   const id = crypto.createHash('md5').update(raw.url).digest('hex').slice(0, 12);
+  const bestStrategy = analyzeBestStrategy({
+    remoteType,
+    track,
+    timingBucket: timing.bucket,
+    matchScore: clampedScore,
+  });
 
   const whyGoodFit =
     track === 'dotnet_fullstack'
@@ -335,6 +413,8 @@ function classifyAndScoreJob(
     url: raw.url,
     postedAt: raw.postedAt || new Date().toISOString(),
     isFresh48h,
+    postingTiming: timing.label,
+    bestStrategy,
     matchScore: clampedScore,
     matchedSkills,
     salaryHint: raw.salaryHint || (isIndia ? 'Target 12+ LPA band' : 'Global Remote'),
@@ -535,11 +615,11 @@ async function fetchWwrProgramming(): Promise<RawJobCandidate[]> {
 async function fetchDirectAtsBoards(): Promise<RawJobCandidate[]> {
   const ghBoards = [
     { slug: 'groww', company: 'Groww (India)' },
-    { slug: 'rubrik', company: 'Rubrik (India)' },
-    { slug: 'twilio', company: 'Twilio (India)' },
-    { slug: 'samsara', company: 'Samsara (India)' },
-    { slug: 'coinbase', company: 'Coinbase (India)' },
-    { slug: 'airbnb', company: 'Airbnb (India)' },
+    { slug: 'rubrik', company: 'Rubrik' },
+    { slug: 'twilio', company: 'Twilio' },
+    { slug: 'samsara', company: 'Samsara' },
+    { slug: 'coinbase', company: 'Coinbase' },
+    { slug: 'airbnb', company: 'Airbnb' },
     { slug: 'cockroachlabs', company: 'Cockroach Labs' },
     { slug: 'gitlab', company: 'GitLab' },
     { slug: 'stripe', company: 'Stripe' },
@@ -808,18 +888,30 @@ export async function getCareerJobRadar(autoFetchIfStale = false): Promise<Caree
     } catch {
       matchedSkills = [];
     }
+    const postedAt = String(r.posted_at);
+    const remoteType = String(r.remote_type) as CareerJobListing['remoteType'];
+    const track = String(r.track) as JobTrack;
+    const matchScore = Number(r.match_score);
+    const timing = computePostingTiming(postedAt);
     return {
       id: String(r.id),
       title: String(r.title),
       company: String(r.company),
       location: String(r.location),
-      remoteType: String(r.remote_type) as CareerJobListing['remoteType'],
-      track: String(r.track) as JobTrack,
+      remoteType,
+      track,
       source: String(r.source),
       url: String(r.url),
-      postedAt: String(r.posted_at),
-      isFresh48h: Number(r.is_fresh_48h) === 1,
-      matchScore: Number(r.match_score),
+      postedAt,
+      isFresh48h: timing.isFresh48h || Number(r.is_fresh_48h) === 1,
+      postingTiming: timing.label,
+      bestStrategy: analyzeBestStrategy({
+        remoteType,
+        track,
+        timingBucket: timing.bucket,
+        matchScore,
+      }),
+      matchScore,
       matchedSkills,
       salaryHint: String(r.salary_hint ?? ''),
       whyGoodFit: String(r.why_good_fit ?? ''),

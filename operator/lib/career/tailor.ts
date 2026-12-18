@@ -9,6 +9,8 @@ import {
 import type { JobApplicationStatus } from '@/lib/planner/types';
 import { getSchedulerDb } from '@/lib/scheduler/db';
 import {
+  analyzeBestStrategy,
+  computePostingTiming,
   getCareerJobRadar,
   refreshCareerJobRadar,
   type CareerJobListing,
@@ -43,6 +45,8 @@ export interface TailoredResumePacket {
   qa: TailoredQaItem[];
   outreachDm: string;
   jdSnippet: string;
+  postingTiming: string;
+  bestStrategy: string;
   usedAi: boolean;
   status: PacketStatus;
   applicationId: string | null;
@@ -59,6 +63,9 @@ export interface TailorJobInput {
   url?: string;
   jdText?: string;
   track?: JobTrack;
+  postedAt?: string;
+  postingTiming?: string;
+  bestStrategy?: string;
   salaryHint?: string;
   allowAi?: boolean;
 }
@@ -92,6 +99,8 @@ interface PacketRow {
   tailored_qa_json: string;
   outreach_dm: string;
   jd_snippet: string;
+  posting_timing?: string;
+  best_strategy?: string;
   used_ai: number;
   status: PacketStatus;
   application_id: string | null;
@@ -140,10 +149,10 @@ export async function ensureTailorTables(): Promise<void> {
     const db = await getSchedulerDb();
     if (process.env.TURSO_DATABASE_URL) {
       try {
-        await db.prepare('SELECT id FROM career_tailored_packets LIMIT 1').get();
+        await db.prepare('SELECT id, posting_timing, best_strategy FROM career_tailored_packets LIMIT 1').get();
         return;
       } catch {
-        // fall through to DDL
+        // fall through to DDL / migration
       }
     }
     await db.exec(`
@@ -168,6 +177,8 @@ export async function ensureTailorTables(): Promise<void> {
         tailored_qa_json TEXT NOT NULL DEFAULT '[]',
         outreach_dm TEXT NOT NULL DEFAULT '',
         jd_snippet TEXT NOT NULL DEFAULT '',
+        posting_timing TEXT NOT NULL DEFAULT '',
+        best_strategy TEXT NOT NULL DEFAULT '',
         used_ai INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'ready_to_submit',
         application_id TEXT,
@@ -181,6 +192,12 @@ export async function ensureTailorTables(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_tailor_updated
         ON career_tailored_packets(updated_at DESC);
     `);
+    for (const colSql of [
+      "ALTER TABLE career_tailored_packets ADD COLUMN posting_timing TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE career_tailored_packets ADD COLUMN best_strategy TEXT NOT NULL DEFAULT ''",
+    ]) {
+      await db.exec(colSql).catch(() => null);
+    }
   })();
   return initialized;
 }
@@ -194,7 +211,25 @@ function safeJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+function inferRemoteBucket(location: string): CareerJobListing['remoteType'] {
+  if (/\b(india|bengaluru|bangalore|pune|hyderabad|chennai|gurgaon|gurugram|noida|delhi|mumbai|odisha|bhubaneswar)\b/i.test(location)) {
+    return 'India / Hybrid';
+  }
+  if (/\b(apac|asia)\b/i.test(location)) {
+    return 'APAC / Remote';
+  }
+  return 'Global Remote';
+}
+
 function mapPacket(row: PacketRow): TailoredResumePacket {
+  const atsScore = Number(row.ats_score ?? 0);
+  const remoteType = inferRemoteBucket(row.location);
+  const fallbackStrategy = analyzeBestStrategy({
+    remoteType,
+    track: row.track,
+    timingBucket: 'this_week',
+    matchScore: atsScore,
+  });
   return {
     id: row.id,
     jobId: row.job_id,
@@ -204,7 +239,7 @@ function mapPacket(row: PacketRow): TailoredResumePacket {
     source: row.source,
     url: row.url,
     track: row.track,
-    atsScore: Number(row.ats_score ?? 0),
+    atsScore,
     matchedKeywords: safeJson<string[]>(row.matched_keywords_json, []),
     missingKeywords: safeJson<string[]>(row.missing_keywords_json, []),
     tailoredHeadline: row.tailored_headline,
@@ -215,6 +250,8 @@ function mapPacket(row: PacketRow): TailoredResumePacket {
     qa: safeJson<TailoredQaItem[]>(row.tailored_qa_json, []),
     outreachDm: row.outreach_dm,
     jdSnippet: row.jd_snippet,
+    postingTiming: row.posting_timing?.trim() || 'Active posting',
+    bestStrategy: row.best_strategy?.trim() || fallbackStrategy,
     usedAi: Number(row.used_ai) === 1,
     status: row.status,
     applicationId: row.application_id,
@@ -665,6 +702,18 @@ export async function tailorResumeForJob(input: TailorJobInput): Promise<Tailore
   const track = input.track ?? inferTrackFromText(`${role} ${jdText}`);
   const { matchedKeywords, missingKeywords, atsScore } = analyzeAtsKeywords(jdText, role, track);
   const tmpl = TRACK_TEMPLATES[track];
+  const timing = input.postedAt
+    ? computePostingTiming(input.postedAt)
+    : { bucket: 'early_bird_24h' as const, label: input.postingTiming?.trim() || 'Active / Manual JD' };
+  const postingTiming = input.postingTiming?.trim() || timing.label;
+  const bestStrategy =
+    input.bestStrategy?.trim() ||
+    analyzeBestStrategy({
+      remoteType: inferRemoteBucket(location),
+      track,
+      timingBucket: timing.bucket,
+      matchScore: atsScore,
+    });
 
   const tailored =
     input.allowAi === false
@@ -716,7 +765,8 @@ export async function tailorResumeForJob(input: TailorJobInput): Promise<Tailore
           track = ?, ats_score = ?, matched_keywords_json = ?, missing_keywords_json = ?,
           tailored_headline = ?, tailored_summary = ?, tailored_skills_json = ?,
           lead_bullets_json = ?, assoc_bullets_json = ?, tailored_qa_json = ?,
-          outreach_dm = ?, jd_snippet = ?, used_ai = ?, application_id = ?, updated_at = ?
+          outreach_dm = ?, jd_snippet = ?, posting_timing = ?, best_strategy = ?,
+          used_ai = ?, application_id = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -738,6 +788,8 @@ export async function tailorResumeForJob(input: TailorJobInput): Promise<Tailore
         JSON.stringify(tailored.qa),
         tailored.outreachDm,
         jdText.slice(0, 1200),
+        postingTiming,
+        bestStrategy,
         tailored.usedAi ? 1 : 0,
         applicationId,
         now,
@@ -751,8 +803,9 @@ export async function tailorResumeForJob(input: TailorJobInput): Promise<Tailore
           ats_score, matched_keywords_json, missing_keywords_json,
           tailored_headline, tailored_summary, tailored_skills_json,
           lead_bullets_json, assoc_bullets_json, tailored_qa_json,
-          outreach_dm, jd_snippet, used_ai, status, application_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          outreach_dm, jd_snippet, posting_timing, best_strategy,
+          used_ai, status, application_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -775,6 +828,8 @@ export async function tailorResumeForJob(input: TailorJobInput): Promise<Tailore
         JSON.stringify(tailored.qa),
         tailored.outreachDm,
         jdText.slice(0, 1200),
+        postingTiming,
+        bestStrategy,
         tailored.usedAi ? 1 : 0,
         nextStatus,
         applicationId,
@@ -882,7 +937,8 @@ export async function sendCareerPacketsEmail(
           <td style="padding:10px 8px;font-size:13px;">
             <strong style="color:#111827;">${escapeHtml(p.company)}</strong><br/>
             <span style="color:#4b5563;">${escapeHtml(p.role)}</span><br/>
-            <span style="font-size:11px;color:#6b7280;">${escapeHtml(p.location)} · ${escapeHtml(TRACK_LABELS[p.track])}</span>
+            <span style="font-size:11px;color:#6b7280;">${escapeHtml(p.location)} · ${escapeHtml(TRACK_LABELS[p.track])} · <em>${escapeHtml(p.postingTiming)}</em></span><br/>
+            <span style="font-size:11px;color:#0f766e;"><strong>Strategy:</strong> ${escapeHtml(p.bestStrategy)}</span>
           </td>
           <td style="padding:10px 8px;font-size:13px;white-space:nowrap;">
             <strong>${p.atsScore}% ATS</strong><br/>
@@ -930,7 +986,7 @@ export async function sendCareerPacketsEmail(
     '',
     ...packets.map((p, i) => {
       const pdfUrl = viraAppUrl(`/api/career/resume-pdf?packetId=${encodeURIComponent(p.id)}`);
-      return `${i + 1}. ${p.company} - ${p.role} (${p.atsScore}% ATS | ${p.status})\n   Job: ${p.url || 'Manual JD'}\n   PDF: ${pdfUrl}`;
+      return `${i + 1}. ${p.company} - ${p.role} (${p.atsScore}% ATS | ${p.postingTiming} | ${p.status})\n   Strategy: ${p.bestStrategy}\n   Job: ${p.url || 'Manual JD'}\n   PDF: ${pdfUrl}`;
     }),
     '',
     `Career Dashboard: ${careerUrl}`,
@@ -969,8 +1025,13 @@ export async function prepareBatchPacketsAndEmail(options?: {
       .filter(Boolean),
   );
 
-  const candidates = radar.jobs.filter((j) => !closedUrls.has(j.url.trim().toLowerCase()));
-  const pool = candidates.length >= limit ? candidates : radar.jobs;
+  const rawCandidates = radar.jobs.filter((j) => !closedUrls.has(j.url.trim().toLowerCase()));
+  const pool = [...(rawCandidates.length >= limit ? rawCandidates : radar.jobs)].sort(
+    (a, b) =>
+      (b.isFresh48h ? 1 : 0) - (a.isFresh48h ? 1 : 0) ||
+      b.matchScore - a.matchScore ||
+      b.postedAt.localeCompare(a.postedAt),
+  );
 
   // Prioritize distinct companies first, then fill up to `limit` if needed
   const selected: CareerJobListing[] = [];
@@ -1007,6 +1068,9 @@ export async function prepareBatchPacketsAndEmail(options?: {
       url: job.url,
       jdText: `${job.title} at ${job.company}. Skills: ${job.matchedSkills.join(', ')}. ${job.whyGoodFit}`,
       track: job.track,
+      postedAt: job.postedAt,
+      postingTiming: job.postingTiming,
+      bestStrategy: job.bestStrategy,
       salaryHint: job.salaryHint,
       allowAi: options?.allowAi ?? true,
     }),

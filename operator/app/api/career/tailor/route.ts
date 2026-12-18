@@ -56,6 +56,9 @@ export async function POST(request: NextRequest) {
         url,
         jdText,
         track: typeof body.track === 'string' ? (body.track as JobTrack) : undefined,
+        postedAt: typeof body.postedAt === 'string' ? body.postedAt : undefined,
+        postingTiming: typeof body.postingTiming === 'string' ? body.postingTiming : undefined,
+        bestStrategy: typeof body.bestStrategy === 'string' ? body.bestStrategy : undefined,
         salaryHint: typeof body.salaryHint === 'string' ? body.salaryHint : undefined,
       });
 

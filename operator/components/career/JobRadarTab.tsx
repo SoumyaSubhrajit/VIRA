@@ -157,6 +157,9 @@ export function JobRadarTab({
           source: job.source,
           url: job.url,
           track: job.track,
+          postedAt: job.postedAt,
+          postingTiming: job.postingTiming,
+          bestStrategy: job.bestStrategy,
           salaryHint: job.salaryHint,
           jdText: `${job.title} at ${job.company}. Skills: ${job.matchedSkills.join(', ')}. ${job.whyGoodFit}`,
         }),
@@ -665,7 +668,7 @@ export function JobRadarTab({
                   Tailored Packet: {selectedPacket.company} — {selectedPacket.role}
                 </CardTitle>
                 <CardDescription>
-                  ATS Keyword Match: <strong>{selectedPacket.atsScore}%</strong> · Track: {TRACK_LABELS[selectedPacket.track]} · {selectedPacket.usedAi ? 'AI-reworded' : 'Track-matched'}
+                  ATS Keyword Match: <strong>{selectedPacket.atsScore}%</strong> · Track: {TRACK_LABELS[selectedPacket.track]} · {selectedPacket.postingTiming} · {selectedPacket.usedAi ? 'AI-reworded' : 'Track-matched'}
                 </CardDescription>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -689,6 +692,10 @@ export function JobRadarTab({
             </div>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
+            <div className="rounded-lg border border-emerald-500/30 bg-background/80 p-2.5">
+              <span className="font-semibold text-emerald-700 dark:text-emerald-400">Best Strategy: </span>
+              <span className="text-foreground">{selectedPacket.bestStrategy}</span>
+            </div>
             <div>
               <div className="font-semibold text-foreground">Tailored Headline</div>
               <p className="text-muted-foreground">{selectedPacket.tailoredHeadline}</p>
@@ -787,7 +794,7 @@ export function JobRadarTab({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge variant="default">{job.matchScore}% Fit</Badge>
                         {packet && <Badge variant="success">{packet.atsScore}% ATS Ready</Badge>}
-                        {job.isFresh48h && <Badge variant="success">Fresh &lt;48h</Badge>}
+                        <Badge variant={job.isFresh48h ? 'success' : 'muted'}>{job.postingTiming}</Badge>
                         <Badge variant="muted">{job.remoteType}</Badge>
                         <span className="text-[11px] text-muted-foreground">
                           {job.company} · {job.location} · {job.source}
@@ -868,6 +875,9 @@ export function JobRadarTab({
                   </div>
 
                   <p className="text-xs text-muted-foreground">{job.whyGoodFit}</p>
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                    <strong>Strategy:</strong> {job.bestStrategy}
+                  </p>
                 </CardContent>
               </Card>
             );

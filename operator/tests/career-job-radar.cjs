@@ -69,6 +69,30 @@ async function main() {
             publication_date: nowIso,
             description: 'Work authorization in the US required. C# .NET',
           },
+          {
+            title: 'Software Engineer (Remote - US)',
+            company_name: 'TwilioUS',
+            url: 'https://remotive.example/skip-remote-us',
+            candidate_required_location: 'Remote - US',
+            publication_date: nowIso,
+            description: 'Python React Remote',
+          },
+          {
+            title: 'Backend Engineer',
+            company_name: 'IsraelRemoteCo',
+            url: 'https://remotive.example/skip-israel',
+            candidate_required_location: 'Remote, Israel',
+            publication_date: nowIso,
+            description: 'Node.js Python',
+          },
+          {
+            title: 'Full-Stack Developer',
+            company_name: 'GlobalRemoteCo',
+            url: 'https://remotive.example/keep-worldwide',
+            candidate_required_location: 'Worldwide',
+            publication_date: nowIso,
+            description: 'Python React.js Node.js AI',
+          },
         ],
       });
     }
@@ -95,24 +119,30 @@ async function main() {
     assert.equal(await jobRadar.isCareerJobRadarStale(4), true);
     const payload = await jobRadar.refreshCareerJobRadar();
 
-    assert.equal(payload.jobs.length, 2, `Expected 2 valid jobs (filtered senior & US-only), got ${payload.jobs.length}`);
+    assert.equal(payload.jobs.length, 3, `Expected 3 valid jobs (India + Worldwide kept; US/Israel/senior filtered), got ${payload.jobs.length}`);
     assert.equal(payload.jobs[0].company, 'InsurFlow');
     assert.equal(payload.jobs[0].track, 'dotnet_fullstack');
     assert.equal(payload.jobs[0].isFresh48h, true);
+    assert.ok(payload.jobs[0].postingTiming.includes('Early Bird'), 'Expected posting timing label');
+    assert.ok(payload.jobs[0].bestStrategy.includes('Apply Fast'), 'Expected strategy analysis');
     assert.ok(payload.jobs[0].matchScore >= 85, `Expected high score, got ${payload.jobs[0].matchScore}`);
     assert.ok(payload.jobs[0].outreachDm.includes('2.7 years'), 'Expected tailored outreach DM');
 
     const sdetJob = payload.jobs.find((j) => j.company === 'Groww (India)');
     assert.ok(sdetJob && sdetJob.remoteType === 'India / Hybrid');
 
+    const globalJob = payload.jobs.find((j) => j.company === 'GlobalRemoteCo');
+    assert.ok(globalJob && globalJob.remoteType === 'Global Remote');
+
     assert.equal(await jobRadar.isCareerJobRadarStale(4), false);
 
     const cached = await jobRadar.getCareerJobRadar(false);
-    assert.equal(cached.jobs.length, 2);
+    assert.equal(cached.jobs.length, 3);
+    assert.ok(cached.jobs[0].postingTiming && cached.jobs[0].bestStrategy);
     assert.equal(cached.prepPlan.length, 4);
     assert.equal(cached.targetCompanies.length, 4);
 
-    console.log('PASS: 12+ LPA Career Job Radar filtering, scoring, DM generation, India/Remote tagging, and cache verified.');
+    console.log('PASS: 12+ LPA Career Job Radar filtering, scoring, DM generation, India/Remote tagging, timing & strategy, and cache verified.');
   } finally {
     global.fetch = originalFetch;
   }
