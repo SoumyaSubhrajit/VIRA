@@ -142,10 +142,16 @@ const DOTNET_RE =
   /(?:^|[^a-z0-9])(?:\.net|c#|csharp|asp\.net|ef core|entity framework)(?=$|[^a-z0-9])/i;
 
 const CORE_ROLE_RE =
-  /(?:^|[^a-z0-9])(?:\.net|c#|csharp|asp\.net|full[- ]?stack|playwright|selenium|sdet|test automation|qa automation|automation engineer|backend|software engineer|python|typescript|react)(?=$|[^a-z0-9])/i;
+  /(?:^|[^a-z0-9])(?:\.net|c#|csharp|asp\.net|full[- ]?stack|playwright|selenium|sdet|test automation|qa automation|automation engineer|backend|software engineer|software developer|sde[- ]?[12]?|python|typescript|react)(?=$|[^a-z0-9])/i;
+
+const EXCLUDE_NON_CODING_RE =
+  /\b(account executive|sales|recruiter|talent|marketing|legal|finance|product manager|program manager|designer|technical writer|customer support|support engineer|solutions architect|field engineer)\b/i;
 
 const EXCLUDE_SENIOR_RE =
-  /\b(principal|staff engineer|director|manager|vp |vice president|head of|architect|10\+ years|8\+ years|intern\b|internship)\b/i;
+  /\b(lead|tech lead|team lead|principal|staff|director|manager|vp |vice president|head of|architect|5\+ years|6\+ years|7\+ years|8\+ years|10\+ years|intern\b|internship)\b/i;
+
+const SENIOR_TITLE_PENALTY_RE = /\b(senior|sr\.?)\b/i;
+const PRESALES_PENALTY_RE = /\b(pre-?sales|post-?sales|customer engineering|solutions consultant)\b/i;
 
 const INDIA_OR_REMOTE_RE =
   /\b(india|bengaluru|bangalore|pune|hyderabad|chennai|gurgaon|gurugram|noida|delhi|mumbai|odisha|bhubaneswar|apac|asia|worldwide|anywhere|remote|global)\b/i;
@@ -222,6 +228,7 @@ function classifyAndScoreJob(
   const hay = `${raw.title} ${raw.company} ${raw.location} ${raw.description}`;
   if (!CORE_ROLE_RE.test(hay)) return null;
   if (EXCLUDE_SENIOR_RE.test(raw.title)) return null;
+  if (EXCLUDE_NON_CODING_RE.test(raw.title)) return null;
   const locAndTitle = `${raw.title} ${raw.location}`;
   if (NON_INDIA_LOCK_RE.test(locAndTitle) && !/\b(india|worldwide|anywhere|apac)\b/i.test(locAndTitle)) return null;
   if (/\b(us[- ]only|united states only|usa only|work authorization in the us)\b/i.test(hay) && !/\b(india|worldwide|anywhere)\b/i.test(locAndTitle)) return null;
@@ -233,9 +240,9 @@ function classifyAndScoreJob(
   const skillRules: Array<[string, RegExp, number]> = [
     ['.NET / C#', DOTNET_RE, 32],
     ['Playwright / Automation', /\b(playwright|selenium|cypress|sdet|test automation|qa automation)\b/i, 28],
-    ['Full-Stack / React / TS', /\b(full[- ]?stack|react|typescript|next\.?js|angular)\b/i, 16],
-    ['SQL / DB', /\b(sql|postgres|sql server|mssql|redis)\b/i, 12],
-    ['Python / AI Workflows', /\b(python|ai|llm|agent|automation)\b/i, 12],
+    ['Full-Stack / React / Node', /\b(full[- ]?stack|react|typescript|next\.?js|node\.?js|express)\b/i, 16],
+    ['SQL / MongoDB / Redis', /\b(sql|postgres|sql server|mssql|mongodb|mysql|redis)\b/i, 12],
+    ['Python / AI / Agents', /\b(python|ai|llm|agent|rag|automation)\b/i, 14],
   ];
 
   for (const [label, re, pts] of skillRules) {
@@ -245,24 +252,44 @@ function classifyAndScoreJob(
     }
   }
 
-  // Prefer jobs matching the user's core track rather than pure unrelated frontend/DevOps
-  const hasCoreTrack = matchedSkills.some(
-    (s) => s === '.NET / C#' || s === 'Playwright / Automation' || s === 'Full-Stack / React / TS',
-  );
-  if (!hasCoreTrack && !/\b(python|backend|qa|automation)\b/i.test(raw.title)) return null;
-
-  const isIndia = /\b(india|bengaluru|bangalore|pune|hyderabad|chennai|gurgaon|gurugram|noida|mumbai|odisha|bhubaneswar)\b/i.test(
+  const isIndia = /\b(india|bengaluru|bangalore|pune|hyderabad|chennai|gurgaon|gurugram|noida|delhi|mumbai|odisha|bhubaneswar)\b/i.test(
     `${raw.location} ${raw.description}`,
   );
   const isApac = /\b(apac|asia)\b/i.test(raw.location);
+
+  // Prefer jobs matching the user's core track, OR India/Remote Software Engineer / SDE ATS listings
+  const hasCoreTrack = matchedSkills.some(
+    (s) =>
+      s === '.NET / C#' ||
+      s === 'Playwright / Automation' ||
+      s === 'Full-Stack / React / Node' ||
+      s === 'Python / AI / Agents',
+  );
+  const isSoftwareTitle = /\b(python|backend|qa|automation|software engineer|software developer|sde)\b/i.test(raw.title);
+  if (!hasCoreTrack && !(isSoftwareTitle && (isIndia || raw.source.includes('ATS')))) return null;
+
+  if (matchedSkills.length === 0 && isSoftwareTitle) {
+    matchedSkills.push('Full-Stack / Backend SWE');
+    score += 12;
+  }
+
   if (isIndia) score += 18;
   else if (isApac) score += 12;
   else score += 6;
 
+  // Penalize Senior/Pre-sales titles so 2-3 YOE core engineering roles rank first
+  const hasMidYoeExplicit = /\b(1[-–]3|2[-–]4|2[-–]5|2\+|3\+)\s*years?\b/i.test(hay);
+  if (SENIOR_TITLE_PENALTY_RE.test(raw.title) && !hasMidYoeExplicit) {
+    score -= 22;
+  }
+  if (PRESALES_PENALTY_RE.test(raw.title)) {
+    score -= 12;
+  }
+
   // Resume bonus if user uploaded resume
   if (resumeText.trim().length > 50) {
     const resumeLower = resumeText.toLowerCase();
-    for (const kw of ['playwright', 'selenium', 'c#', '.net', 'sql', 'react', 'typescript', 'python', 'api', 'azure', 'docker']) {
+    for (const kw of ['playwright', 'selenium', 'c#', '.net', 'sql', 'mongodb', 'redis', 'react', 'node', 'python', 'api', 'docker', 'guidewire']) {
       if (resumeLower.includes(kw) && hay.toLowerCase().includes(kw)) {
         score += 3;
       }
@@ -508,6 +535,12 @@ async function fetchWwrProgramming(): Promise<RawJobCandidate[]> {
 async function fetchDirectAtsBoards(): Promise<RawJobCandidate[]> {
   const ghBoards = [
     { slug: 'groww', company: 'Groww (India)' },
+    { slug: 'rubrik', company: 'Rubrik (India)' },
+    { slug: 'twilio', company: 'Twilio (India)' },
+    { slug: 'samsara', company: 'Samsara (India)' },
+    { slug: 'coinbase', company: 'Coinbase (India)' },
+    { slug: 'airbnb', company: 'Airbnb (India)' },
+    { slug: 'cockroachlabs', company: 'Cockroach Labs' },
     { slug: 'gitlab', company: 'GitLab' },
     { slug: 'stripe', company: 'Stripe' },
     { slug: 'cloudflare', company: 'Cloudflare' },
@@ -518,13 +551,25 @@ async function fetchDirectAtsBoards(): Promise<RawJobCandidate[]> {
     { slug: 'canonical', company: 'Canonical' },
   ];
 
+  const leverBoards = [
+    { slug: 'cred', company: 'CRED (India)' },
+    { slug: 'meesho', company: 'Meesho (India)' },
+    { slug: 'paytm', company: 'Paytm (India)' },
+  ];
+
+  const ashbyBoards = [
+    { slug: 'posthog', company: 'PostHog' },
+    { slug: 'replit', company: 'Replit' },
+    { slug: 'openai', company: 'OpenAI' },
+  ];
+
   const results: RawJobCandidate[] = [];
 
   await Promise.all([
     ...ghBoards.map(async ({ slug, company }) => {
       try {
         const res = await fetch(`https://boards-api.greenhouse.io/v1/boards/${slug}/jobs`, {
-          signal: AbortSignal.timeout(6500),
+          signal: AbortSignal.timeout(5500),
         });
         if (!res.ok) return;
         const json = (await res.json()) as {
@@ -554,35 +599,70 @@ async function fetchDirectAtsBoards(): Promise<RawJobCandidate[]> {
         // ignore partial ATS error
       }
     }),
-    (async () => {
+    ...leverBoards.map(async ({ slug, company }) => {
       try {
-        const res = await fetch('https://api.lever.co/v0/postings/cred?mode=json', {
-          signal: AbortSignal.timeout(6500),
+        const res = await fetch(`https://api.lever.co/v0/postings/${slug}?mode=json`, {
+          signal: AbortSignal.timeout(5500),
         });
         if (!res.ok) return;
         const jobs = (await res.json()) as Array<{
           text?: string;
           hostedUrl?: string;
           createdAt?: number;
+          descriptionPlain?: string;
           categories?: { location?: string; team?: string };
         }>;
         for (const j of jobs) {
           if (!j.text || !j.hostedUrl || !CORE_ROLE_RE.test(j.text)) continue;
           results.push({
             title: j.text,
-            company: 'CRED (India)',
+            company,
             location: j.categories?.location || 'Bengaluru, India',
             source: 'Lever ATS',
             url: j.hostedUrl,
             postedAt: j.createdAt ? new Date(j.createdAt).toISOString() : new Date().toISOString(),
-            description: `CRED ${j.categories?.team || 'Engineering'} role in India`,
-            salaryHint: '15–25+ LPA Tier',
+            description: `${company} ${j.categories?.team || 'Engineering'} ${(j.descriptionPlain || '').slice(0, 400)}`,
+            salaryHint: '14–25+ LPA Tier',
           });
         }
       } catch {
-        // ignore
+        // ignore partial ATS error
       }
-    })(),
+    }),
+    ...ashbyBoards.map(async ({ slug, company }) => {
+      try {
+        const res = await fetch(`https://api.ashbyhq.com/posting-api/job-board/${slug}`, {
+          signal: AbortSignal.timeout(5500),
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          jobs?: Array<{
+            title?: string;
+            jobUrl?: string;
+            publishedAt?: string;
+            location?: string;
+            isRemote?: boolean;
+          }>;
+        };
+        for (const j of json.jobs ?? []) {
+          if (!j.title || !j.jobUrl || !CORE_ROLE_RE.test(j.title)) continue;
+          const loc = j.location || (j.isRemote ? 'Remote' : '');
+          if (!INDIA_OR_REMOTE_RE.test(`${j.title} ${loc}`)) continue;
+          results.push({
+            title: j.title,
+            company,
+            location: loc || 'Remote',
+            source: 'Ashby ATS',
+            url: j.jobUrl,
+            postedAt: j.publishedAt || new Date().toISOString(),
+            description: `${company} engineering role (${loc})`,
+            salaryHint: 'Global Remote / Startup',
+          });
+        }
+      } catch {
+        // ignore partial ATS error
+      }
+    }),
   ]);
 
   return results;
@@ -619,7 +699,7 @@ export async function refreshCareerJobRadar(): Promise<CareerJobRadarPayload> {
 
     const topJobs = [...dedup.values()]
       .sort((a, b) => b.matchScore - a.matchScore || b.postedAt.localeCompare(a.postedAt))
-      .slice(0, 45);
+      .slice(0, 65);
 
     const activeSources = new Set(topJobs.map((j) => j.source));
     const now = new Date().toISOString();

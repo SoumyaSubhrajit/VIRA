@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "scheduler": "node --env-file=.env.local scheduler.js",
-    "test": "node tests/mail-reliability.cjs && node tests/finance-control.cjs && node tests/gym-reminders.cjs && node tests/audit-fixes.cjs && node tests/radar-sources.cjs && node tests/career-job-radar.cjs",
+    "test": "node tests/mail-reliability.cjs && node tests/finance-control.cjs && node tests/gym-reminders.cjs && node tests/audit-fixes.cjs && node tests/radar-sources.cjs && node tests/career-job-radar.cjs && node tests/career-tailor.cjs",
     "test:gym-reminders": "node tests/gym-reminders.cjs"
   },
   "dependencies": {
@@ -31,6 +31,7 @@
     "mem0ai": "^3.3.1",
     "next": "^16.3.3",
     "node-cron": "^4.2.1",
+    "pdf-lib": "^1.17.1",
     "pdf-parse": "^2.4.5",
     "react": "19.2.4",
     "react-dom": "19.2.4",

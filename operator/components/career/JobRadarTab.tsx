@@ -7,10 +7,14 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
+  FileText,
+  Mail,
   Plus,
   RefreshCw,
   Send,
+  Sparkles,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -20,6 +24,7 @@ import type {
   CareerJobRadarPayload,
   JobTrack,
 } from '@/lib/career/jobRadar';
+import type { PacketStatus, TailoredResumePacket } from '@/lib/career/tailor';
 import type { JobApplication, JobApplicationStatus } from '@/lib/planner/types';
 
 type JobsApiResponse = CareerJobRadarPayload & {
@@ -36,6 +41,7 @@ const TRACK_LABELS: Record<'all' | JobTrack, string> = {
 const LOCATION_FILTERS = ['All Locations', 'India / Hybrid', 'APAC / Remote', 'Global Remote'] as const;
 
 const STATUS_OPTIONS: JobApplicationStatus[] = ['target', 'applied', 'interview', 'offer', 'rejected'];
+const PACKET_STATUS_OPTIONS: PacketStatus[] = ['ready_to_submit', 'applied', 'interview', 'offer', 'rejected'];
 
 export function JobRadarTab({
   onAddPrepToRoadmap,
@@ -45,13 +51,28 @@ export function JobRadarTab({
   initialView?: 'jobs' | 'prep';
 }) {
   const [payload, setPayload] = useState<JobsApiResponse | null>(null);
+  const [packets, setPackets] = useState<TailoredResumePacket[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [bgSyncing, setBgSyncing] = useState(false);
   const [trackFilter, setTrackFilter] = useState<'all' | JobTrack>('all');
   const [locFilter, setLocFilter] = useState<string>('All Locations');
   const [notice, setNotice] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Tailoring state
+  const [tailoringJobId, setTailoringJobId] = useState<string | null>(null);
+  const [selectedPacket, setSelectedPacket] = useState<TailoredResumePacket | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [emailBusy, setEmailBusy] = useState(false);
+
+  // Paste any JD / URL studio
+  const [pasteCompany, setPasteCompany] = useState('');
+  const [pasteRole, setPasteRole] = useState('');
+  const [pasteUrl, setPasteUrl] = useState('');
+  const [pasteJd, setPasteJd] = useState('');
+  const [pasteBusy, setPasteBusy] = useState(false);
 
   // Quick manual external application logger (LinkedIn / Naukri / Referral)
   const [manualCompany, setManualCompany] = useState('');
@@ -63,9 +84,12 @@ export function JobRadarTab({
   const loadJobs = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/career/jobs', { cache: 'no-store' });
-      const json = (await res.json()) as JobsApiResponse;
-      if (res.ok && Array.isArray(json.jobs)) {
+      const [jobsRes, tailorRes] = await Promise.all([
+        fetch('/api/career/jobs', { cache: 'no-store' }),
+        fetch('/api/career/tailor', { cache: 'no-store' }),
+      ]);
+      const json = (await jobsRes.json()) as JobsApiResponse;
+      if (jobsRes.ok && Array.isArray(json.jobs)) {
         setPayload(json);
         if (json.refreshingInBackground) {
           setBgSyncing(true);
@@ -82,6 +106,10 @@ export function JobRadarTab({
           setBgSyncing(false);
         }
       }
+      if (tailorRes.ok) {
+        const tJson = (await tailorRes.json()) as { packets?: TailoredResumePacket[] };
+        if (Array.isArray(tJson.packets)) setPackets(tJson.packets);
+      }
     } finally {
       setLoading(false);
     }
@@ -94,6 +122,7 @@ export function JobRadarTab({
   async function handleRefresh() {
     setRefreshing(true);
     setNotice('');
+    setErrorMsg('');
     try {
       const res = await fetch('/api/career/jobs', {
         method: 'POST',
@@ -111,8 +140,201 @@ export function JobRadarTab({
     }
   }
 
+  async function handleTailorJob(job: CareerJobListing) {
+    setTailoringJobId(job.id);
+    setNotice('');
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/career/tailor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'tailor_one',
+          jobId: job.id,
+          company: job.company,
+          role: job.title,
+          location: job.location,
+          source: job.source,
+          url: job.url,
+          track: job.track,
+          salaryHint: job.salaryHint,
+          jdText: `${job.title} at ${job.company}. Skills: ${job.matchedSkills.join(', ')}. ${job.whyGoodFit}`,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        packet?: TailoredResumePacket;
+        packets?: TailoredResumePacket[];
+        applications?: JobApplication[];
+      };
+      if (!res.ok || !json.packet) {
+        setErrorMsg(json.error || 'Failed to tailor resume.');
+        return;
+      }
+      if (json.packets) setPackets(json.packets);
+      if (json.applications) {
+        setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
+      }
+      setSelectedPacket(json.packet);
+      setNotice(
+        `Tailored resume packet saved for ${json.packet.company} (${json.packet.atsScore}% ATS${json.packet.usedAi ? ' · AI tuned' : ' · Track tuned'}).`,
+      );
+    } finally {
+      setTailoringJobId(null);
+    }
+  }
+
+  async function handlePasteTailor(e: React.FormEvent) {
+    e.preventDefault();
+    if ((!pasteUrl.trim() && !pasteJd.trim() && !pasteRole.trim()) || pasteBusy) return;
+    setPasteBusy(true);
+    setNotice('');
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/career/tailor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'tailor_one',
+          company: pasteCompany.trim(),
+          role: pasteRole.trim(),
+          url: pasteUrl.trim(),
+          jdText: pasteJd.trim(),
+          source: pasteUrl.includes('naukri')
+            ? 'Naukri'
+            : pasteUrl.includes('linkedin')
+              ? 'LinkedIn'
+              : 'Pasted JD',
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        packet?: TailoredResumePacket;
+        packets?: TailoredResumePacket[];
+        applications?: JobApplication[];
+      };
+      if (!res.ok || !json.packet) {
+        setErrorMsg(json.error || 'Could not tailor pasted JD.');
+        return;
+      }
+      if (json.packets) setPackets(json.packets);
+      if (json.applications) {
+        setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
+      }
+      setSelectedPacket(json.packet);
+      setNotice(`Tailored packet created for ${json.packet.company} — ${json.packet.role} (${json.packet.atsScore}% ATS).`);
+      setPasteCompany('');
+      setPasteRole('');
+      setPasteUrl('');
+      setPasteJd('');
+    } finally {
+      setPasteBusy(false);
+    }
+  }
+
+  async function handleBatchPrepareAndEmail() {
+    if (batchBusy) return;
+    setBatchBusy(true);
+    setNotice('');
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/career/tailor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'batch_prepare_and_email',
+          limit: 20,
+          sendEmail: true,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        preparedCount?: number;
+        distinctCompanies?: number;
+        aiTailoredCount?: number;
+        packets?: TailoredResumePacket[];
+        applications?: JobApplication[];
+        emailResult?: { sent?: boolean; recipient?: string; provider?: string; error?: string };
+      };
+      if (!res.ok) {
+        setErrorMsg(json.error || 'Batch prepare failed.');
+        return;
+      }
+      if (json.packets) setPackets(json.packets);
+      if (json.applications) {
+        setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
+      }
+      const emailNote = json.emailResult?.sent
+        ? `Email sent to ${json.emailResult.recipient} (${json.emailResult.provider}).`
+        : `Email not sent (${json.emailResult?.error || 'check mail config'}).`;
+      setNotice(
+        `Saved ${json.preparedCount ?? 0} tailored packets across ${json.distinctCompanies ?? 0} companies (${json.aiTailoredCount ?? 0} AI-tuned) in DB. ${emailNote}`,
+      );
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function handleEmailHistory() {
+    if (emailBusy) return;
+    setEmailBusy(true);
+    setNotice('');
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/career/tailor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'email_history' }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        emailResult?: { sent?: boolean; recipient?: string; provider?: string; error?: string };
+      };
+      if (!res.ok || !json.emailResult?.sent) {
+        setErrorMsg(json.emailResult?.error || json.error || 'Could not send history email.');
+        return;
+      }
+      setNotice(`DB job history emailed to ${json.emailResult.recipient} via ${json.emailResult.provider}.`);
+    } finally {
+      setEmailBusy(false);
+    }
+  }
+
+  async function handlePacketStatusChange(id: string, status: PacketStatus) {
+    const res = await fetch('/api/career/tailor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'update_status', id, status }),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      updated?: TailoredResumePacket;
+      packets?: TailoredResumePacket[];
+      applications?: JobApplication[];
+    };
+    if (res.ok && json.packets) {
+      setPackets(json.packets);
+      if (selectedPacket?.id === id && json.updated) setSelectedPacket(json.updated);
+      if (json.applications) {
+        setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
+      }
+    }
+  }
+
   async function handleMarkApplied(job: CareerJobListing) {
     setNotice('');
+    const existingPacket = packets.find(
+      (p) => p.url && p.url.trim().toLowerCase() === job.url.trim().toLowerCase(),
+    );
+    if (existingPacket) {
+      await handlePacketStatusChange(existingPacket.id, 'applied');
+      setNotice(`Marked ${job.company} (${job.title}) as applied in DB history.`);
+      return;
+    }
     const res = await fetch('/api/career/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -178,21 +400,30 @@ export function JobRadarTab({
     }
   }
 
-  async function handleCopyDm(job: CareerJobListing) {
+  async function handleCopyText(id: string, text: string) {
     try {
-      await navigator.clipboard.writeText(job.outreachDm);
-      setCopiedId(job.id);
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
       window.setTimeout(() => setCopiedId(null), 2000);
     } catch {
-      setNotice(job.outreachDm);
+      setNotice(text);
     }
   }
 
   const jobs = payload?.jobs ?? [];
   const applications = payload?.applications ?? [];
-  const appliedUrls = new Set(applications.map((a) => a.url.toLowerCase()).filter(Boolean));
+  const packetByUrl = new Map(
+    packets.filter((p) => p.url).map((p) => [p.url.trim().toLowerCase(), p]),
+  );
+  const appliedUrls = new Set(
+    applications
+      .filter((a) => a.status !== 'target')
+      .map((a) => a.url.toLowerCase())
+      .filter(Boolean),
+  );
   const freshCount = jobs.filter((j) => j.isFresh48h).length;
-  const activeCount = applications.filter((a) => a.status !== 'rejected').length;
+  const submittedCount = applications.filter((a) => a.status !== 'rejected' && a.status !== 'target').length;
+  const queuedPacketsCount = packets.filter((p) => p.status === 'ready_to_submit').length;
 
   const visibleJobs = jobs.filter((job) => {
     const tOk = trackFilter === 'all' || job.track === trackFilter;
@@ -210,7 +441,7 @@ export function JobRadarTab({
               Realistic Weeknight Machine (Zero Weekend Guilt)
             </CardTitle>
             <CardDescription>
-              Office 11:30 AM – 8:30 PM, weekends dedicated to your mother. Do 75 min total on Mon–Fri nights: 45–60 min focused prep + 20–30 min applying to 3–5 surgical roles.
+              Office 11:30 AM – 8:30 PM, weekends dedicated to your mother. Do 75 min total on Mon–Fri nights: 45–60 min focused prep + 20–30 min applying to high-fit tailored packets.
             </CardDescription>
           </CardHeader>
           <CardContent className="grid gap-3 md:grid-cols-2">
@@ -256,7 +487,7 @@ export function JobRadarTab({
               Target Companies Paying 12–18+ LPA for .NET + Automation (2.7 YOE)
             </CardTitle>
             <CardDescription>
-              Skip Google/Microsoft DSA traps for this jump. Target these 4 buckets where your exact C#/.NET + Playwright stack gets interviews fast.
+              Skip Google/Microsoft DSA traps for this jump. Target these 4 buckets where your exact C#/.NET + Playwright + AI stack gets interviews fast.
             </CardDescription>
           </CardHeader>
           <CardContent className="grid gap-3 md:grid-cols-2">
@@ -294,22 +525,31 @@ export function JobRadarTab({
               <div className="flex items-center gap-2">
                 <Briefcase className="h-4 w-4 text-emerald-600" />
                 <span className="text-sm font-semibold">
-                  12+ LPA Surgical Job Radar (.NET / Full-Stack / Playwright Automation)
+                  12+ LPA Surgical Job Radar &amp; Resume Tailor Studio
                 </span>
                 {bgSyncing && <Badge variant="muted">Syncing in background...</Badge>}
               </div>
               <p className="text-xs text-muted-foreground">
-                Instead of 100 spam clicks/day, target 3–5 high-fit, fresh roles per night + send a short referral DM.
-                {!payload?.resumeUploaded && ' Tip: upload your resume under VIRA Profile for tighter keyword scoring.'}
+                Tailors your verified resume per JD without hallucinating skills, saves company history in DB, and emails ready-to-submit PDFs.
               </p>
             </div>
-            <Button size="sm" variant="outline" onClick={handleRefresh} disabled={refreshing}>
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              {refreshing ? 'Syncing...' : 'Sync Jobs'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" onClick={handleRefresh} disabled={refreshing}>
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                {refreshing ? 'Syncing...' : 'Sync Jobs'}
+              </Button>
+              <Button size="sm" onClick={handleBatchPrepareAndEmail} disabled={batchBusy}>
+                <Sparkles className={`h-3.5 w-3.5 ${batchBusy ? 'animate-pulse' : ''}`} />
+                {batchBusy ? 'Tailoring 20 Jobs...' : 'Prepare Top 20 Packets & Email Me'}
+              </Button>
+              <Button size="sm" variant="outline" onClick={handleEmailHistory} disabled={emailBusy || packets.length === 0}>
+                <Mail className="h-3.5 w-3.5" />
+                {emailBusy ? 'Sending...' : 'Email History'}
+              </Button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3 text-center">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
             <div className="rounded-lg border border-border bg-muted/30 p-3">
               <div className="text-lg font-bold tabular-nums">{visibleJobs.length}</div>
               <div className="text-[11px] text-muted-foreground">Matched Roles</div>
@@ -319,17 +559,176 @@ export function JobRadarTab({
               <div className="text-[11px] text-muted-foreground">Posted &lt;48h</div>
             </div>
             <div className="rounded-lg border border-border bg-muted/30 p-3">
-              <div className="text-lg font-bold tabular-nums">{activeCount}</div>
-              <div className="text-[11px] text-muted-foreground">Active Applications</div>
+              <div className="text-lg font-bold tabular-nums text-amber-600">{queuedPacketsCount}</div>
+              <div className="text-[11px] text-muted-foreground">Ready PDF Packets</div>
+            </div>
+            <div className="rounded-lg border border-border bg-muted/30 p-3">
+              <div className="text-lg font-bold tabular-nums">{submittedCount}</div>
+              <div className="text-[11px] text-muted-foreground">Submitted by You</div>
             </div>
           </div>
         </CardContent>
       </Card>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs font-medium text-emerald-600">
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
           {notice}
         </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-medium text-red-600">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Paste Any JD / URL Tailor Studio */}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <FileText className="h-4 w-4 text-emerald-600" />
+            Tailor Resume for Any Naukri / LinkedIn / Company JD
+          </CardTitle>
+          <CardDescription>
+            No fragile XPaths: paste a job URL or JD text, generate a JD-matched 1-page ATS PDF + answers, and save to DB history.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handlePasteTailor} className="space-y-2.5">
+            <div className="grid gap-2 sm:grid-cols-3">
+              <input
+                value={pasteCompany}
+                onChange={(e) => setPasteCompany(e.target.value)}
+                placeholder="Company (e.g. Razorpay, Zurich)"
+                className="h-9 rounded-lg border border-border bg-background px-3 text-xs"
+              />
+              <input
+                value={pasteRole}
+                onChange={(e) => setPasteRole(e.target.value)}
+                placeholder="Role (e.g. Full-Stack .NET / SDET)"
+                className="h-9 rounded-lg border border-border bg-background px-3 text-xs"
+              />
+              <input
+                value={pasteUrl}
+                onChange={(e) => setPasteUrl(e.target.value)}
+                placeholder="Job Posting URL (optional)"
+                className="h-9 rounded-lg border border-border bg-background px-3 text-xs"
+              />
+            </div>
+            <textarea
+              value={pasteJd}
+              onChange={(e) => setPasteJd(e.target.value)}
+              rows={3}
+              placeholder="Paste the job description responsibilities & required skills here (or pass a public Greenhouse/Lever/company URL above)..."
+              className="w-full rounded-lg border border-border bg-background p-3 text-xs"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                <a
+                  href="/api/career/resume-pdf?track=dotnet_fullstack"
+                  className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-muted/40"
+                >
+                  <Download className="h-3 w-3" /> .NET Track PDF
+                </a>
+                <a
+                  href="/api/career/resume-pdf?track=backend_ai"
+                  className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-muted/40"
+                >
+                  <Download className="h-3 w-3" /> AI/Backend PDF
+                </a>
+                <a
+                  href="/api/career/resume-pdf?track=automation_sdet"
+                  className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-muted/40"
+                >
+                  <Download className="h-3 w-3" /> SDET/Playwright PDF
+                </a>
+              </div>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={pasteBusy || (!pasteUrl.trim() && !pasteJd.trim() && !pasteRole.trim())}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {pasteBusy ? 'Tailoring...' : 'Tailor Resume & PDF'}
+              </Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
+      {/* Active Tailored Packet Preview Drawer */}
+      {selectedPacket && (
+        <Card className="border-emerald-500/40 bg-emerald-500/5">
+          <CardHeader className="pb-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-sm">
+                  Tailored Packet: {selectedPacket.company} — {selectedPacket.role}
+                </CardTitle>
+                <CardDescription>
+                  ATS Keyword Match: <strong>{selectedPacket.atsScore}%</strong> · Track: {TRACK_LABELS[selectedPacket.track]} · {selectedPacket.usedAi ? 'AI-reworded' : 'Track-matched'}
+                </CardDescription>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={`/api/career/resume-pdf?packetId=${encodeURIComponent(selectedPacket.id)}`}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download Tailored PDF
+                </a>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handlePacketStatusChange(selectedPacket.id, 'applied')}
+                  disabled={selectedPacket.status === 'applied'}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {selectedPacket.status === 'applied' ? 'Submitted' : 'Mark Submitted'}
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            <div>
+              <div className="font-semibold text-foreground">Tailored Headline</div>
+              <p className="text-muted-foreground">{selectedPacket.tailoredHeadline}</p>
+            </div>
+            <div>
+              <div className="font-semibold text-foreground">Tailored Summary</div>
+              <p className="text-muted-foreground">{selectedPacket.tailoredSummary}</p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {selectedPacket.matchedKeywords.map((kw) => (
+                <Badge key={kw} variant="success">Matched: {kw}</Badge>
+              ))}
+              {selectedPacket.missingKeywords.map((kw) => (
+                <Badge key={kw} variant="muted">Gap (honest): {kw}</Badge>
+              ))}
+            </div>
+            {selectedPacket.qa.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-border bg-background/70 p-3">
+                <div className="font-semibold">Quick Form Answers (Copy-Paste)</div>
+                {selectedPacket.qa.map((item) => (
+                  <div key={item.question} className="space-y-0.5">
+                    <div className="font-medium text-foreground">{item.question}</div>
+                    <p className="text-muted-foreground">{item.answer}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/70 p-2.5">
+              <span className="text-muted-foreground flex-1 min-w-0 truncate">{selectedPacket.outreachDm}</span>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => handleCopyText(`dm-${selectedPacket.id}`, selectedPacket.outreachDm)}
+              >
+                <Copy className="h-3 w-3" />
+                {copiedId === `dm-${selectedPacket.id}` ? 'Copied!' : 'Copy DM'}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {/* Filters */}
@@ -364,7 +763,7 @@ export function JobRadarTab({
       {loading && jobs.length === 0 ? (
         <Card>
           <CardContent className="py-10 text-center text-xs text-muted-foreground">
-            Scanning Greenhouse, Lever, Remotive, Jobicy APAC, Himalayas, RemoteOK &amp; WWR...
+            Scanning Greenhouse, Lever, Ashby, Remotive, Jobicy APAC, Himalayas, RemoteOK &amp; WWR...
           </CardContent>
         </Card>
       ) : visibleJobs.length === 0 ? (
@@ -375,8 +774,11 @@ export function JobRadarTab({
         </Card>
       ) : (
         <div className="space-y-3">
-          {visibleJobs.slice(0, 25).map((job) => {
-            const alreadyApplied = appliedUrls.has(job.url.toLowerCase());
+          {visibleJobs.slice(0, 30).map((job) => {
+            const packet = packetByUrl.get(job.url.trim().toLowerCase());
+            const alreadyApplied =
+              appliedUrls.has(job.url.toLowerCase()) || packet?.status === 'applied';
+            const isBusy = tailoringJobId === job.id;
             return (
               <Card key={job.id}>
                 <CardContent className="p-4 space-y-2.5">
@@ -384,6 +786,7 @@ export function JobRadarTab({
                     <div className="space-y-1 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge variant="default">{job.matchScore}% Fit</Badge>
+                        {packet && <Badge variant="success">{packet.atsScore}% ATS Ready</Badge>}
                         {job.isFresh48h && <Badge variant="success">Fresh &lt;48h</Badge>}
                         <Badge variant="muted">{job.remoteType}</Badge>
                         <span className="text-[11px] text-muted-foreground">
@@ -405,11 +808,29 @@ export function JobRadarTab({
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => handleCopyDm(job)}
+                        disabled={isBusy}
+                        onClick={() => (packet ? setSelectedPacket(packet) : handleTailorJob(job))}
+                      >
+                        <Sparkles className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
+                        {isBusy ? 'Tailoring...' : packet ? 'View Packet' : 'Tailor & PDF'}
+                      </Button>
+                      {packet && (
+                        <a
+                          href={`/api/career/resume-pdf?packetId=${encodeURIComponent(packet.id)}`}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs font-medium hover:bg-muted/40"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          PDF
+                        </a>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleCopyText(job.id, packet?.outreachDm || job.outreachDm)}
                         title="Copy short referral/hiring manager DM"
                       >
                         <Copy className="h-3.5 w-3.5" />
-                        {copiedId === job.id ? 'Copied DM!' : 'Copy DM'}
+                        {copiedId === job.id ? 'Copied!' : 'Copy DM'}
                       </Button>
                       <Button
                         size="sm"
@@ -454,6 +875,70 @@ export function JobRadarTab({
         </div>
       )}
 
+      {/* Tailored Packets DB History */}
+      {packets.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-sm">Tailored Resume &amp; Company History (Saved in DB)</CardTitle>
+            <CardDescription>
+              Every tailored company &amp; role is tracked here with its customized ATS PDF and submission status.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {packets.slice(0, 30).map((pkt) => (
+              <div
+                key={pkt.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold">{pkt.company}</span>
+                    <span>— {pkt.role}</span>
+                    <Badge variant="default">{pkt.atsScore}% ATS</Badge>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {pkt.source} · {TRACK_LABELS[pkt.track]} · Updated {pkt.updatedAt.slice(0, 10)}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button size="sm" variant="outline" onClick={() => setSelectedPacket(pkt)}>
+                    Preview
+                  </Button>
+                  <a
+                    href={`/api/career/resume-pdf?packetId=${encodeURIComponent(pkt.id)}`}
+                    className="inline-flex h-7 items-center gap-1 rounded border border-border bg-card px-2 text-[11px] hover:bg-muted/40"
+                  >
+                    <Download className="h-3 w-3" /> PDF
+                  </a>
+                  {pkt.url && (
+                    <a
+                      href={pkt.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-7 items-center gap-1 rounded border border-border bg-card px-2 text-[11px] hover:bg-muted/40"
+                    >
+                      Job <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                  <select
+                    aria-label={`Packet status for ${pkt.company}`}
+                    value={pkt.status}
+                    onChange={(e) => handlePacketStatusChange(pkt.id, e.target.value as PacketStatus)}
+                    className="h-7 rounded border border-border bg-card px-2 text-[11px]"
+                  >
+                    {PACKET_STATUS_OPTIONS.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
       {/* Manual External Application Logger + Pipeline */}
       <Card>
         <CardHeader>
@@ -490,18 +975,18 @@ export function JobRadarTab({
 
           {applications.length === 0 ? (
             <p className="text-xs text-muted-foreground">
-              0 applications logged yet. Start with 3 high-fit applications tonight.
+              0 applications logged yet. Start by downloading tailored PDFs or logging external submissions.
             </p>
           ) : (
             <div className="space-y-2">
-              {applications.slice(0, 12).map((app) => (
+              {applications.slice(0, 25).map((app) => (
                 <div
                   key={app.id}
                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs"
                 >
                   <div className="min-w-0 flex-1">
                     <span className="font-semibold">{app.company}</span> — {app.role}{' '}
-                    <span className="text-muted-foreground">({app.source} · {app.appliedDate || 'target'})</span>
+                    <span className="text-muted-foreground">({app.source} · {app.appliedDate || 'queued'})</span>
                   </div>
                   <select
                     aria-label={`Status for ${app.company}`}
