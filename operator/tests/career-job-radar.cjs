@@ -86,6 +86,22 @@ async function main() {
             description: 'Node.js Python',
           },
           {
+            title: 'Software Engineer',
+            company_name: 'EstoniaRemoteCo',
+            url: 'https://remotive.example/skip-estonia',
+            candidate_required_location: 'Remote - Estonia',
+            publication_date: nowIso,
+            description: 'Python React.js',
+          },
+          {
+            title: 'Service Desk Technician Tier 1',
+            company_name: 'HelpdeskCo',
+            url: 'https://remotive.example/skip-servicedesk',
+            candidate_required_location: 'Singapore',
+            publication_date: nowIso,
+            description: 'IT support automation AI React workflow',
+          },
+          {
             title: 'Full-Stack Developer',
             company_name: 'GlobalRemoteCo',
             url: 'https://remotive.example/keep-worldwide',

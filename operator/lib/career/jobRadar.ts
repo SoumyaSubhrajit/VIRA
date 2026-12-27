@@ -147,7 +147,7 @@ const CORE_ROLE_RE =
   /(?:^|[^a-z0-9])(?:\.net|c#|csharp|asp\.net|full[- ]?stack|playwright|selenium|sdet|test automation|qa automation|automation engineer|backend|software engineer|software developer|sde[- ]?[12]?|python|typescript|react)(?=$|[^a-z0-9])/i;
 
 const EXCLUDE_NON_CODING_RE =
-  /\b(account executive|sales|recruiter|talent|marketing|legal|finance|product manager|program manager|designer|technical writer|customer support|support engineer|solutions architect|field engineer)\b/i;
+  /\b(account executive|sales|recruiter|talent|marketing|legal|finance|product manager|program manager|designer|technical writer|customer support|support engineer|service desk|help ?desk|it support|desktop support|tier [12] support|technician|sysadmin|system administrator|solutions architect|field engineer)\b/i;
 
 const EXCLUDE_SENIOR_RE =
   /\b(lead|tech lead|team lead|principal|staff|director|manager|vp |vice president|head of|architect|5\+ years|6\+ years|7\+ years|8\+ years|10\+ years|intern\b|internship)\b/i;
@@ -159,7 +159,10 @@ const INDIA_OR_REMOTE_RE =
   /\b(india|bengaluru|bangalore|pune|hyderabad|chennai|gurgaon|gurugram|noida|delhi|mumbai|odisha|bhubaneswar|apac|asia|worldwide|anywhere|remote|global)\b/i;
 
 const NON_INDIA_LOCK_RE =
-  /\b(us[- ]only|us[- ]+remote|remote[- ]+us|united states|usa|u\.s\.|north america only|americas only|must reside in the us|work authorization in the us|canada|latam|emea|uk|united kingdom|ireland|israel|spain|germany|france|poland|brazil|mexico|europe only)\b/i;
+  /\b(us[- ]only|us[- ]+remote|remote[- ]+us|united states|usa|u\.s\.|north america only|americas only|must reside in the us|work authorization in the us|sf bay area|bay area|canada|latam|emea|uk|united kingdom|ireland|israel|estonia|romania|czech|portugal|netherlands|sweden|norway|denmark|finland|italy|belgium|switzerland|austria|hungary|spain|germany|france|poland|brazil|mexico|europe only)\b/i;
+
+const REMOTE_OTHER_COUNTRY_RE =
+  /\bremote\s*[-–,:()\/]\s*(?!india\b|apac\b|asia\b|global\b|worldwide\b|anywhere\b)[a-z]{2,}/i;
 
 export type PostingTimingBucket = 'early_bird_24h' | 'fresh_48h' | 'this_week' | 'older';
 
@@ -302,8 +305,9 @@ function classifyAndScoreJob(
   if (EXCLUDE_SENIOR_RE.test(raw.title)) return null;
   if (EXCLUDE_NON_CODING_RE.test(raw.title)) return null;
   const locAndTitle = `${raw.title} ${raw.location}`;
-  if (NON_INDIA_LOCK_RE.test(locAndTitle) && !/\b(india|worldwide|anywhere|apac|global)\b/i.test(locAndTitle)) return null;
-  if (/\b(us[- ]only|united states only|usa only|work authorization in the us)\b/i.test(hay) && !/\b(india|worldwide|anywhere|global)\b/i.test(locAndTitle)) return null;
+  const allowOverride = /\b(india|worldwide|anywhere|apac|global)\b/i.test(locAndTitle);
+  if ((NON_INDIA_LOCK_RE.test(locAndTitle) || REMOTE_OTHER_COUNTRY_RE.test(locAndTitle)) && !allowOverride) return null;
+  if (/\b(us[- ]only|united states only|usa only|work authorization in the us)\b/i.test(hay) && !allowOverride) return null;
   if (!INDIA_OR_REMOTE_RE.test(`${raw.location} ${raw.description}`)) return null;
 
   const matchedSkills: string[] = [];

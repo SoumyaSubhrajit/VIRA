@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Briefcase,
   Building2,
@@ -66,6 +66,13 @@ export function JobRadarTab({
   const [selectedPacket, setSelectedPacket] = useState<TailoredResumePacket | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
+  const packetDrawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (selectedPacket) {
+      packetDrawerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [selectedPacket]);
 
   // Paste any JD / URL studio
   const [pasteCompany, setPasteCompany] = useState('');
@@ -660,6 +667,7 @@ export function JobRadarTab({
 
       {/* Active Tailored Packet Preview Drawer */}
       {selectedPacket && (
+        <div ref={packetDrawerRef}>
         <Card className="border-emerald-500/40 bg-emerald-500/5">
           <CardHeader className="pb-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -736,6 +744,7 @@ export function JobRadarTab({
             </div>
           </CardContent>
         </Card>
+        </div>
       )}
 
       {/* Filters */}
