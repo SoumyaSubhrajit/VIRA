@@ -1,6 +1,8 @@
 import { PDFParse } from 'pdf-parse';
+import { callLocalOllamaChat, detectLocalOllama, extractCleanJsonText } from '@/lib/ai/ollama';
 import { callOpenAI, resolveOpenAIModel } from '@/lib/ai/openai';
 import { buildFamilyAiContext } from './db';
+import { runLocalImageOcr } from './localOcr';
 import type {
   ExtractedBondDraft,
   FamilyDocument,
@@ -136,8 +138,10 @@ export async function analyzeUploadedBondDocuments(input: {
   userNote?: string;
 }): Promise<ExtractedBondDraft> {
   const textParts: string[] = [];
-  const imageParts: Array<{ name: string; dataUrl: string }> = [];
+  const imageParts: Array<{ name: string; dataUrl: string; base64: string }> = [];
   const pdfFileParts: Array<{ name: string; dataUrl: string }> = [];
+
+  const ollamaCaps = await detectLocalOllama();
 
   for (const f of input.files) {
     if (f.mimeType === 'application/pdf') {
@@ -157,7 +161,12 @@ export async function analyzeUploadedBondDocuments(input: {
         });
       }
     } else if (f.mimeType.startsWith('image/')) {
-      const pageText = typeof f.preExtractedText === 'string' ? cleanExtractedPdfText(f.preExtractedText) : '';
+      let pageText = typeof f.preExtractedText === 'string' ? cleanExtractedPdfText(f.preExtractedText) : '';
+      // If text is sparse and Ollama doesn't have a vision model, extract text locally with Windows OCR ($0).
+      if (pageText.length < 30 && !ollamaCaps.bestVisionModel) {
+        const ocrText = await runLocalImageOcr(f.bytes, f.mimeType).catch(() => '');
+        if (ocrText) pageText = ocrText;
+      }
       if (pageText) {
         textParts.push(`--- Page: ${f.name} ---\n${pageText.slice(0, 14_000)}`);
       }
@@ -165,25 +174,20 @@ export async function analyzeUploadedBondDocuments(input: {
       imageParts.push({
         name: f.name,
         dataUrl: `data:${f.mimeType};base64,${base64}`,
+        base64,
       });
     }
   }
 
   const combinedText = textParts.join('\n\n').trim();
+  const realTextChars = textParts
+    .filter((p) => !p.endsWith('(scanned/no selectable text) ---'))
+    .join('\n')
+    .trim().length;
   const apiKey = process.env.OPENAI_API_KEY;
 
-  if (!apiKey) {
-    return buildFallbackDraft({
-      files: input.files,
-      uploadedDocuments: input.uploadedDocuments,
-      hintHolder: input.hintHolder,
-      combinedText,
-      reason: 'OPENAI_API_KEY is not configured.',
-    });
-  }
-
   const hasReadableContent =
-    textParts.some((p) => !p.endsWith('(scanned/no selectable text) ---')) ||
+    realTextChars > 0 ||
     imageParts.length > 0 ||
     pdfFileParts.length > 0;
 
@@ -194,6 +198,16 @@ export async function analyzeUploadedBondDocuments(input: {
       hintHolder: input.hintHolder,
       combinedText,
       reason: 'PDF had no selectable text and exceeded 3.5 MB for inline vision parsing.',
+    });
+  }
+
+  if (!apiKey && !ollamaCaps.available) {
+    return buildFallbackDraft({
+      files: input.files,
+      uploadedDocuments: input.uploadedDocuments,
+      hintHolder: input.hintHolder,
+      combinedText,
+      reason: 'Neither local Ollama nor OPENAI_API_KEY is configured.',
     });
   }
 
@@ -239,16 +253,19 @@ Categorization Rules:
 - If holder is unclear from the name (Mrs./Smt./Devi -> Mom, Mr./Shri -> Dad), default to the user's hint (${input.hintHolder ?? 'Mom'}).
 - Never invent ID numbers, policy numbers, or dates not visible in the document; leave empty string or 0 and mention in confidenceNote.`;
 
+  const textOnlyPrompt = [
+    `Filename: ${input.files.map((f) => f.name).join(', ')}`,
+    input.hintHolder ? `Holder hint: ${input.hintHolder}` : '',
+    input.userNote ? `User context note: ${input.userNote}` : '',
+    combinedText ? `Extracted document text:\n${combinedText}` : 'No selectable PDF text; please read the attached images carefully.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
   const userContent: Array<Record<string, unknown>> = [
     {
       type: 'text',
-      text: [
-        input.hintHolder ? `Holder hint: ${input.hintHolder}` : '',
-        input.userNote ? `User context note: ${input.userNote}` : '',
-        combinedText ? `Extracted document text:\n${combinedText}` : 'No selectable PDF text; please read the attached images carefully.',
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
+      text: textOnlyPrompt,
     },
   ];
 
@@ -269,54 +286,129 @@ Categorization Rules:
     });
   }
 
-  const model = resolveOpenAIModel('smart');
-  let parsed: Record<string, unknown>;
-  try {
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      signal: AbortSignal.timeout(45_000),
-      body: JSON.stringify({
-        model,
-        temperature: 0.1,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent },
-        ],
-      }),
-    });
+  let parsed: Record<string, unknown> | null = null;
+  let usedLocalModel: string | null = null;
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(`OpenAI extraction failed (${response.status}): ${errText.slice(0, 160)}`);
+  // 1. Try local Ollama FIRST ($0 cost) when either a vision model is installed
+  //    or local PDF/Windows-OCR extraction produced readable text (>= 25 chars).
+  if (ollamaCaps.available) {
+    const localSystemPrompt = `Classify this Indian family/official document into strict JSON. Be concise (skip transcribing full raw text).
+Schema:
+{
+  "holder": "Mom" | "Dad" | "Joint",
+  "category": "identity_kyc" | "bank_account" | "official_doc" | "health_insurance" | "life_insurance" | "govt_bond" | "post_office" | "fd_rd" | "pension_govt" | "other",
+  "title": "Short clear title (e.g. 'Mom Aadhaar Card', 'PAN Card', 'SBI Passbook', 'Official Office Order')",
+  "issuer": "Authority or Bank name",
+  "policyNumber": "PAN/Aadhaar/Account/IFSC/Policy/Order number or empty string",
+  "nominee": "Nominee if shown else empty string",
+  "principalAmount": 0,
+  "currentValue": 0,
+  "sumAssured": 0,
+  "maturityAmount": 0,
+  "premiumAmount": 0,
+  "premiumFrequency": "monthly" | "quarterly" | "half_yearly" | "yearly" | "one_time" | "none",
+  "interestRate": null,
+  "startDate": "YYYY-MM-DD or empty",
+  "nextDueDate": "YYYY-MM-DD or empty",
+  "maturityDate": "YYYY-MM-DD or empty",
+  "status": "active",
+  "plainSummary": "1-2 short clear sentences explaining what this document is."
+}
+Rules: Aadhaar/PAN/Voter/Passport -> "identity_kyc" & "none". Bank/Passbook/Cheque/IFSC -> "bank_account" & "none". Official letters/govt orders/service memos -> "official_doc" & "none". LIC -> "life_insurance". Health/Mediclaim/CGHS -> "health_insurance". RBI/SGB/Bond -> "govt_bond". Post Office -> "post_office". Default holder to ${input.hintHolder ?? 'Mom'}.`;
+
+    try {
+      if (ollamaCaps.bestVisionModel && imageParts.length > 0) {
+        const localRaw = await callLocalOllamaChat({
+          model: ollamaCaps.bestVisionModel,
+          system: localSystemPrompt,
+          user: textOnlyPrompt.slice(0, 6_000),
+          imagesBase64: imageParts.slice(0, 3).map((i) => i.base64),
+          temperature: 0.1,
+          maxTokens: 280,
+          jsonMode: true,
+          timeoutMs: 90_000,
+        });
+        parsed = JSON.parse(extractCleanJsonText(localRaw)) as Record<string, unknown>;
+        usedLocalModel = ollamaCaps.bestVisionModel;
+      } else if (realTextChars >= 25 && ollamaCaps.bestTextModel) {
+        const localRaw = await callLocalOllamaChat({
+          model: ollamaCaps.bestTextModel,
+          system: localSystemPrompt,
+          user: textOnlyPrompt.slice(0, 6_000),
+          temperature: 0.1,
+          maxTokens: 280,
+          jsonMode: true,
+          timeoutMs: 90_000,
+        });
+        parsed = JSON.parse(extractCleanJsonText(localRaw)) as Record<string, unknown>;
+        usedLocalModel = ollamaCaps.bestTextModel;
+      }
+    } catch (ollamaErr) {
+      console.warn(
+        '[family/ai] Local Ollama extraction failed, falling back:',
+        ollamaErr instanceof Error ? ollamaErr.message : String(ollamaErr),
+      );
+      parsed = null;
+    }
+  }
+
+  // 2. Fallback to OpenAI (for image-only scans without OCR/vision or when Ollama isn't running).
+  if (!parsed) {
+    if (!apiKey) {
+      return buildFallbackDraft({
+        files: input.files,
+        uploadedDocuments: input.uploadedDocuments,
+        hintHolder: input.hintHolder,
+        combinedText,
+        reason: realTextChars > 0
+          ? 'Local Ollama could not parse JSON and OPENAI_API_KEY is missing.'
+          : 'Scanned image yielded minimal OCR text and no OpenAI Vision key is configured.',
+      });
     }
 
-    const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const raw = payload.choices?.[0]?.message?.content?.trim();
-    if (!raw) throw new Error('Empty AI extraction response.');
+    const model = resolveOpenAIModel('smart');
+    try {
+      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+          ],
+        }),
+      });
 
-    const cleaned = raw
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/```\s*$/i, '')
-      .trim();
-    parsed = JSON.parse(cleaned) as Record<string, unknown>;
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : 'OpenAI extraction failed';
-    console.warn('[family/ai] Falling back to heuristic draft:', reason);
-    return buildFallbackDraft({
-      files: input.files,
-      uploadedDocuments: input.uploadedDocuments,
-      hintHolder: input.hintHolder,
-      combinedText,
-      reason,
-    });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`OpenAI extraction failed (${response.status}): ${errText.slice(0, 160)}`);
+      }
+
+      const payload = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const raw = payload.choices?.[0]?.message?.content?.trim();
+      if (!raw) throw new Error('Empty AI extraction response.');
+
+      parsed = JSON.parse(extractCleanJsonText(raw)) as Record<string, unknown>;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'OpenAI extraction failed';
+      console.warn('[family/ai] Falling back to heuristic draft:', reason);
+      return buildFallbackDraft({
+        files: input.files,
+        uploadedDocuments: input.uploadedDocuments,
+        hintHolder: input.hintHolder,
+        combinedText,
+        reason,
+      });
+    }
   }
 
   const holderRaw = String(parsed.holder ?? input.hintHolder ?? 'Mom') as FamilyHolder;
@@ -358,7 +450,11 @@ Categorization Rules:
     earlyExitRules: String(parsed.earlyExitRules ?? '').trim(),
     claimChecklist: String(parsed.claimChecklist ?? '').trim(),
     rawExtractedText: [combinedText, String(parsed.rawExtractedText ?? '').trim()].filter(Boolean).join('\n\n'),
-    confidenceNote: String(parsed.confidenceNote ?? 'Please review extracted amounts and dates before saving.').trim(),
+    confidenceNote:
+      String(parsed.confidenceNote ?? '').trim() ||
+      (usedLocalModel
+        ? `Classified locally via Ollama (${usedLocalModel}) for $0 — verify numbers before saving.`
+        : 'Please review extracted amounts and dates before saving.'),
     uploadedDocuments: input.uploadedDocuments,
   };
 }
@@ -409,7 +505,9 @@ export async function analyzeBatchDocuments(input: {
   separateMode?: 'auto_split' | 'single';
 }): Promise<ExtractedBondDraft[]> {
   if (input.separateMode === 'auto_split' && input.files.length > 1) {
-    const concurrency = 3;
+    const ollamaCaps = await detectLocalOllama();
+    // Local Ollama runs serially on one GPU/CPU; keep concurrency=1 so prompts don't queue & timeout.
+    const concurrency = ollamaCaps.available ? 1 : 3;
     const drafts = new Array<ExtractedBondDraft>(input.files.length);
     let nextIdx = 0;
 
@@ -448,8 +546,9 @@ export async function askFamilyAdvisor(question: string): Promise<string> {
   const contextJson = await buildFamilyAiContext();
   return callOpenAI({
     tier: 'smart',
+    preferLocal: true,
     temperature: 0.2,
-    timeoutMs: 30_000,
+    timeoutMs: 45_000,
     system: `You are VIRA Family Wealth & Bonds Advisor for an Indian household where Mom and Dad are Indian government employees (Mom receives a pension and holds multiple old and recent bonds, health insurance, LIC/life policies, and small savings).
 The user relies on you to explain things clearly without financial jargon.
 

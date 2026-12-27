@@ -508,21 +508,52 @@ export default function PolicyEditorModal({
             {docs.length === 0 ? (
               <p style={{ fontSize: '12px', color: 'var(--text-dim)' }}>No files attached yet.</p>
             ) : (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                {docs.map((doc) => (
-                  <a
-                    key={doc.id}
-                    href={`/api/family/doc/${encodeURIComponent(doc.id)}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={styles.badge}
-                    style={{ textDecoration: 'none', padding: '5px 10px', fontSize: '11px', textTransform: 'none' }}
-                  >
-                    <FileText size={12} />
-                    <span>{doc.originalName}</span>
-                    <ExternalLink size={11} />
-                  </a>
-                ))}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                {docs.map((doc) => {
+                  const isImage = doc.mimeType.startsWith('image/');
+                  const href = `/api/family/doc/${encodeURIComponent(doc.id)}`;
+                  return (
+                    <a
+                      key={doc.id}
+                      href={href}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        textDecoration: 'none',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '4px',
+                        padding: '6px',
+                        borderRadius: '8px',
+                        border: '1px solid var(--border-default)',
+                        background: 'var(--bg-inset)',
+                        width: isImage ? '132px' : 'auto',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {isImage && (
+                        <img
+                          src={href}
+                          alt={doc.originalName}
+                          style={{
+                            width: '100%',
+                            height: '86px',
+                            objectFit: 'cover',
+                            borderRadius: '6px',
+                            background: '#fff',
+                          }}
+                        />
+                      )}
+                      <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px' }}>
+                        <FileText size={12} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {doc.originalName}
+                        </span>
+                        <ExternalLink size={11} style={{ flexShrink: 0 }} />
+                      </span>
+                    </a>
+                  );
+                })}
               </div>
             )}
           </div>

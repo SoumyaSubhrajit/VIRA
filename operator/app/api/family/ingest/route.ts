@@ -1,19 +1,207 @@
+import crypto from 'crypto';
+import fs from 'fs/promises';
+import path from 'path';
 import { NextRequest, NextResponse } from 'next/server';
 import { analyzeBatchDocuments, extractPdfText, type InputUploadFile } from '@/lib/family/ai';
-import { attachDocumentsToPolicy } from '@/lib/family/db';
-import { splitMixedPdfToPages } from '@/lib/family/pdfSplit';
-import { isSupportedFamilyDocMime, storeFamilyFile } from '@/lib/family/storage';
-import type { FamilyDocument, FamilyHolder } from '@/lib/family/types';
+import { attachDocumentsToPolicy, familyDocsDirectory, getFamilyDocumentById } from '@/lib/family/db';
+import { countPdfPages, splitMixedPdfPageRange, type SplitPdfPageArtifact } from '@/lib/family/pdfSplit';
+import { isSupportedFamilyDocMime, readFamilyFileStream, storeFamilyFile } from '@/lib/family/storage';
+import type { ExtractedBondDraft, FamilyDocument, FamilyHolder } from '@/lib/family/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB per file (local); 3.5 MB Turso cloud blob limit applies without Blob token
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_FILES_PER_BATCH = 10;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STAGED_TTL_MS = 2 * 60 * 60_000;
+
+function stagedPdfDir(): string {
+  return path.join(familyDocsDirectory(), '_staged');
+}
+
+async function cleanupStaleStagedPdfs(): Promise<void> {
+  try {
+    const dir = stagedPdfDir();
+    await fs.mkdir(dir, { recursive: true });
+    const entries = await fs.readdir(dir);
+    const now = Date.now();
+    await Promise.all(
+      entries.map(async (name) => {
+        const full = path.join(dir, name);
+        const st = await fs.stat(full).catch(() => null);
+        if (st && now - st.mtimeMs > STAGED_TTL_MS) {
+          await fs.unlink(full).catch(() => undefined);
+        }
+      }),
+    );
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+function parseHolder(raw: unknown): FamilyHolder | undefined {
+  const s = String(raw ?? '').trim();
+  return s === 'Mom' || s === 'Dad' || s === 'Joint' ? s : undefined;
+}
+
+async function readDocumentBytes(doc: FamilyDocument): Promise<Buffer> {
+  const res = await readFamilyFileStream(doc);
+  if (res.bytes) return res.bytes;
+  if (res.stream) {
+    const arr = await new Response(res.stream).arrayBuffer();
+    return Buffer.from(arr);
+  }
+  throw new Error('Could not read stored PDF bytes.');
+}
+
+async function storeAndAnalyzeArtifacts(input: {
+  artifacts: SplitPdfPageArtifact[];
+  hintHolder?: FamilyHolder;
+  userNote?: string;
+}): Promise<ExtractedBondDraft[]> {
+  const uploadedDocs = await Promise.all(
+    input.artifacts.map((pageItem) => {
+      const pageFile = new File([new Uint8Array(pageItem.bytes)], pageItem.name, {
+        type: pageItem.mimeType,
+      });
+      return storeFamilyFile({
+        file: pageFile,
+        bytes: pageItem.bytes,
+        policyId: null,
+        extractedText: pageItem.extractedText,
+      });
+    }),
+  );
+
+  const parsedFiles: InputUploadFile[] = input.artifacts.map((pageItem) => ({
+    name: pageItem.name,
+    mimeType: pageItem.mimeType,
+    bytes: pageItem.bytes,
+    preExtractedText: pageItem.extractedText,
+  }));
+
+  return analyzeBatchDocuments({
+    files: parsedFiles,
+    uploadedDocuments: uploadedDocs,
+    hintHolder: input.hintHolder,
+    userNote: input.userNote || undefined,
+    separateMode: 'auto_split',
+  });
+}
+
+async function handleJsonBatchPhase(request: NextRequest) {
+  const body = (await request.json().catch(() => ({}))) as {
+    phase?: string;
+    stageId?: string;
+    docId?: string;
+    filename?: string;
+    startPage?: number;
+    batchSize?: number;
+    hintHolder?: string;
+    userNote?: string;
+    cleanup?: boolean;
+  };
+
+  const hintHolder = parseHolder(body.hintHolder);
+  const userNote = String(body.userNote ?? '').trim();
+  const startPage = Math.max(1, Number(body.startPage ?? 1) || 1);
+  const batchSize = Math.max(1, Math.min(8, Number(body.batchSize ?? 4) || 4));
+
+  if (body.phase === 'process_staged_range') {
+    const stageId = String(body.stageId ?? '').trim();
+    if (!UUID_RE.test(stageId)) {
+      return NextResponse.json({ error: 'Invalid staging session ID.' }, { status: 400 });
+    }
+    const stagedPath = path.join(stagedPdfDir(), `${stageId}.pdf`);
+    const bytes = await fs.readFile(stagedPath).catch(() => null);
+    if (!bytes) {
+      return NextResponse.json({ error: 'Staged PDF expired or not found. Upload the file again.' }, { status: 404 });
+    }
+
+    if (body.cleanup) {
+      await fs.unlink(stagedPath).catch(() => undefined);
+      return NextResponse.json({ ok: true, cleaned: true });
+    }
+
+    const filename = String(body.filename ?? 'mixed-bundle.pdf').trim() || 'mixed-bundle.pdf';
+    const split = await splitMixedPdfPageRange(bytes, filename, {
+      startPage,
+      maxPages: batchSize,
+      forceSplitSingleOversized: true,
+    });
+    if (!split || split.pages.length === 0) {
+      await fs.unlink(stagedPath).catch(() => undefined);
+      return NextResponse.json({ error: 'Could not read pages from staged PDF.' }, { status: 400 });
+    }
+
+    const drafts = await storeAndAnalyzeArtifacts({
+      artifacts: split.pages,
+      hintHolder,
+      userNote: userNote || undefined,
+    });
+
+    if (!split.hasMore) {
+      await fs.unlink(stagedPath).catch(() => undefined);
+    }
+
+    return NextResponse.json({
+      ok: true,
+      drafts,
+      totalPages: split.totalPages,
+      startPage: split.startPage,
+      endPage: split.endPage,
+      hasMore: split.hasMore,
+    });
+  }
+
+  if (body.phase === 'split_existing_doc') {
+    const docId = String(body.docId ?? '').trim();
+    if (!docId) {
+      return NextResponse.json({ error: 'Document ID is required.' }, { status: 400 });
+    }
+    const doc = await getFamilyDocumentById(docId);
+    if (!doc) {
+      return NextResponse.json({ error: 'Saved document not found.' }, { status: 404 });
+    }
+    if (doc.mimeType !== 'application/pdf') {
+      return NextResponse.json({ error: 'Selected document is not a PDF.' }, { status: 400 });
+    }
+    const bytes = await readDocumentBytes(doc);
+    const split = await splitMixedPdfPageRange(bytes, doc.originalName, {
+      startPage,
+      maxPages: batchSize,
+      forceSplitSingleOversized: true,
+    });
+    if (!split || split.pages.length === 0) {
+      return NextResponse.json({ error: 'Could not extract pages from this saved PDF.' }, { status: 400 });
+    }
+    const drafts = await storeAndAnalyzeArtifacts({
+      artifacts: split.pages,
+      hintHolder,
+      userNote: userNote || undefined,
+    });
+    return NextResponse.json({
+      ok: true,
+      drafts,
+      totalPages: split.totalPages,
+      startPage: split.startPage,
+      endPage: split.endPage,
+      hasMore: split.hasMore,
+    });
+  }
+
+  return NextResponse.json({ error: 'Invalid ingestion phase.' }, { status: 400 });
+}
 
 export async function POST(request: NextRequest) {
   try {
+    const contentType = request.headers.get('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      return await handleJsonBatchPhase(request);
+    }
+
     let form: FormData;
     try {
       form = await request.formData();
@@ -25,6 +213,8 @@ export async function POST(request: NextRequest) {
         { status: 400 },
       );
     }
+
+    const phase = String(form.get('phase') ?? '').trim();
     const rawFiles = form.getAll('files').filter((f): f is File => f instanceof File && f.size > 0);
     if (rawFiles.length === 0) {
       return NextResponse.json({ error: 'Select at least one PDF, JPG, PNG, or WebP file.' }, { status: 400 });
@@ -33,16 +223,34 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: `Upload up to ${MAX_FILES_PER_BATCH} files per batch.` }, { status: 400 });
     }
 
-    const hintHolderRaw = String(form.get('hintHolder') ?? '').trim();
-    const hintHolder: FamilyHolder | undefined =
-      hintHolderRaw === 'Mom' || hintHolderRaw === 'Dad' || hintHolderRaw === 'Joint'
-        ? hintHolderRaw
-        : undefined;
+    if (phase === 'stage_pdf') {
+      const file = rawFiles[0];
+      if (file.size > MAX_FILE_BYTES) {
+        return NextResponse.json({ error: `${file.name} exceeds the 50 MB limit.` }, { status: 400 });
+      }
+      const safeMime = isSupportedFamilyDocMime(file.type, file.name);
+      if (safeMime !== 'application/pdf') {
+        return NextResponse.json({ error: `${file.name} is not a PDF.` }, { status: 400 });
+      }
+      await cleanupStaleStagedPdfs();
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const totalPages = await countPdfPages(bytes).catch(() => 1);
+      const stageId = crypto.randomUUID();
+      await fs.mkdir(stagedPdfDir(), { recursive: true });
+      await fs.writeFile(path.join(stagedPdfDir(), `${stageId}.pdf`), bytes);
+      return NextResponse.json({
+        ok: true,
+        stageId,
+        filename: file.name,
+        totalPages,
+      });
+    }
+
+    const hintHolder = parseHolder(form.get('hintHolder'));
     const userNote = String(form.get('userNote') ?? '').trim();
     const attachToPolicyId = String(form.get('attachToPolicyId') ?? '').trim();
     const separateRaw = String(form.get('separateMode') ?? '').trim();
-    const separateMode: 'auto_split' | 'single' =
-      separateRaw === 'single' ? 'single' : 'auto_split';
+    const separateMode: 'auto_split' | 'single' = separateRaw === 'single' ? 'single' : 'auto_split';
 
     const parsedFiles: InputUploadFile[] = [];
     const uploadedDocs: FamilyDocument[] = [];
@@ -50,10 +258,7 @@ export async function POST(request: NextRequest) {
 
     for (const file of rawFiles) {
       if (file.size > MAX_FILE_BYTES) {
-        return NextResponse.json(
-          { error: `${file.name} exceeds the 50 MB limit.` },
-          { status: 400 },
-        );
+        return NextResponse.json({ error: `${file.name} exceeds the 50 MB limit.` }, { status: 400 });
       }
       const safeMime = isSupportedFamilyDocMime(file.type, file.name);
       if (!safeMime) {
@@ -64,40 +269,43 @@ export async function POST(request: NextRequest) {
       }
       const bytes = Buffer.from(await file.arrayBuffer());
 
-      // When uploading a multi-page or >3.5 MB scanned mixed PDF in auto_split mode,
-      // split into compact per-page files (text PDFs or compressed JPEGs) so Cloud DB & AI
-      // can read and categorize PAN, Aadhaar, Bank, Bonds, and Official pages separately.
       if (safeMime === 'application/pdf' && !attachToPolicyId && separateMode === 'auto_split') {
-        const splitResult = await splitMixedPdfToPages(bytes, file.name).catch(() => null);
+        const splitResult = await splitMixedPdfPageRange(bytes, file.name, { startPage: 1, maxPages: 6 }).catch(
+          () => null,
+        );
         if (splitResult && splitResult.pages.length > 0) {
-          if (splitResult.truncated) {
+          if (splitResult.hasMore) {
             warnings.push(
-              `${file.name} had ${splitResult.totalPages} pages; processed the first ${splitResult.pages.length} pages cleanly.`,
+              `${file.name} had ${splitResult.totalPages} pages; processed pages 1–${splitResult.endPage}.`,
             );
           }
-          for (const pageItem of splitResult.pages) {
-            const pageFile = new File([new Uint8Array(pageItem.bytes)], pageItem.name, { type: pageItem.mimeType });
-            const stored = await storeFamilyFile({
-              file: pageFile,
-              bytes: pageItem.bytes,
-              policyId: null,
-              extractedText: pageItem.extractedText,
-            });
-            uploadedDocs.push(stored);
+          const storedBatch = await Promise.all(
+            splitResult.pages.map((pageItem) => {
+              const pageFile = new File([new Uint8Array(pageItem.bytes)], pageItem.name, {
+                type: pageItem.mimeType,
+              });
+              return storeFamilyFile({
+                file: pageFile,
+                bytes: pageItem.bytes,
+                policyId: null,
+                extractedText: pageItem.extractedText,
+              });
+            }),
+          );
+          for (let idx = 0; idx < splitResult.pages.length; idx += 1) {
+            uploadedDocs.push(storedBatch[idx]);
             parsedFiles.push({
-              name: pageItem.name,
-              mimeType: pageItem.mimeType,
-              bytes: pageItem.bytes,
-              preExtractedText: pageItem.extractedText,
+              name: splitResult.pages[idx].name,
+              mimeType: splitResult.pages[idx].mimeType,
+              bytes: splitResult.pages[idx].bytes,
+              preExtractedText: splitResult.pages[idx].extractedText,
             });
           }
           continue;
         }
       }
 
-      const extractedText =
-        safeMime === 'application/pdf' ? await extractPdfText(bytes).catch(() => '') : '';
-
+      const extractedText = safeMime === 'application/pdf' ? await extractPdfText(bytes).catch(() => '') : '';
       const stored = await storeFamilyFile({
         file,
         bytes,

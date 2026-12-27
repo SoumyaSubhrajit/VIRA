@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { callOpenAIJson } from '@/lib/ai/openai';
 import { getSchedulerDb } from '@/lib/scheduler/db';
 import { saveCareerData } from './careerData';
 
@@ -531,27 +532,19 @@ export async function importCareerRoadmap(input: {
   }
 
   const goalTitle = input.goalTitle?.trim() || DEFAULT_GOAL;
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY is required to parse uploaded roadmaps.');
-  }
-
-  const model = process.env.OPENAI_FINANCE_MODEL || 'gpt-4o-mini';
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    signal: AbortSignal.timeout(30_000),
-    body: JSON.stringify({
-      model,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content: `Parse the user's career/learning roadmap into clear sequential Stages (3 to 7 stages) and concrete daily/milestone Tasks (2 to 6 tasks per stage).
+  const parsed = await callOpenAIJson<{
+    goalTitle?: string;
+    stages?: Array<{
+      title?: string;
+      focus?: string;
+      tasks?: Array<{ title?: string; criteria?: string }>;
+    }>;
+  }>({
+    tier: 'fast',
+    preferLocal: true,
+    temperature: 0.2,
+    timeoutMs: 45_000,
+    system: `Parse the user's career/learning roadmap into clear sequential Stages (3 to 7 stages) and concrete daily/milestone Tasks (2 to 6 tasks per stage).
 Return strict JSON:
 {
   "goalTitle": "...",
@@ -565,34 +558,11 @@ Return strict JSON:
     }
   ]
 }`,
-        },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            targetRole: goalTitle,
-            roadmapContent: rawText.slice(0, 16_000),
-          }),
-        },
-      ],
+    user: JSON.stringify({
+      targetRole: goalTitle,
+      roadmapContent: rawText.slice(0, 16_000),
     }),
   });
-
-  if (!res.ok) {
-    throw new Error(`Failed to parse roadmap (${res.status}).`);
-  }
-
-  const payload = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  const raw = payload.choices?.[0]?.message?.content;
-  if (!raw) throw new Error('Empty roadmap parser response.');
-
-  const parsed = JSON.parse(raw) as {
-    goalTitle?: string;
-    stages?: Array<{
-      title: string;
-      focus?: string;
-      tasks: Array<{ title: string; criteria?: string }>;
-    }>;
-  };
 
   if (!Array.isArray(parsed.stages) || parsed.stages.length === 0) {
     throw new Error('Could not extract stages from the provided roadmap.');

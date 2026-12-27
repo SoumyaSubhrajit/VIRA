@@ -18,10 +18,15 @@ export interface SplitPdfPageArtifact {
 export interface SplitMixedPdfResult {
   pages: SplitPdfPageArtifact[];
   totalPages: number;
+  startPage: number;
+  endPage: number;
+  hasMore: boolean;
   truncated: boolean;
 }
 
-async function encodePngToJpeg(pngBytes: Buffer): Promise<{ bytes: Buffer; mimeType: 'image/jpeg' | 'image/png'; ext: '.jpg' | '.png' }> {
+async function encodePngToJpeg(
+  pngBytes: Buffer,
+): Promise<{ bytes: Buffer; mimeType: 'image/jpeg' | 'image/png'; ext: '.jpg' | '.png' }> {
   try {
     const img = await loadImage(pngBytes);
     const canvas = createCanvas(img.width, img.height);
@@ -29,23 +34,29 @@ async function encodePngToJpeg(pngBytes: Buffer): Promise<{ bytes: Buffer; mimeT
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, img.width, img.height);
     ctx.drawImage(img, 0, 0);
-    const jpg = Buffer.from(await canvas.encode('jpeg', 82));
+    const jpg = Buffer.from(await canvas.encode('jpeg', 78));
     return { bytes: jpg, mimeType: 'image/jpeg', ext: '.jpg' };
   } catch {
     return { bytes: pngBytes, mimeType: 'image/png', ext: '.png' };
   }
 }
 
+export async function countPdfPages(bytes: Buffer): Promise<number> {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  return doc.getPageCount();
+}
+
 /**
- * Splits a multi-page or oversized (>3.2 MB) mixed PDF into compact per-page files.
+ * Splits a specific page range of a multi-page or oversized (>3.2 MB) PDF into
+ * compact per-page files:
  * - Text-rich pages under 3.2 MB stay single-page PDFs.
- * - Scanned/image-only or oversized pages are rendered to compressed JPEG images
- *   so Turso Cloud DB (<3.5 MB) and OpenAI Vision can store and read every page cleanly.
+ * - Scanned/image-only or oversized pages are rendered in a single batch call to
+ *   compressed JPEGs (<= ~500 KB) so Turso Cloud DB and OpenAI Vision handle all pages fast.
  */
-export async function splitMixedPdfToPages(
+export async function splitMixedPdfPageRange(
   bytes: Buffer,
   filename: string,
-  maxPages = DEFAULT_MAX_PAGES,
+  options: { startPage?: number; maxPages?: number; forceSplitSingleOversized?: boolean } = {},
 ): Promise<SplitMixedPdfResult | null> {
   let srcDoc: PDFDocument;
   try {
@@ -55,13 +66,18 @@ export async function splitMixedPdfToPages(
   }
 
   const totalPages = srcDoc.getPageCount();
-  if (totalPages <= 1 && bytes.byteLength <= MAX_CLOUD_PAGE_BYTES) {
+  if (totalPages === 0) return null;
+
+  const startPage = Math.max(1, Math.min(totalPages, Math.floor(options.startPage ?? 1)));
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_MAX_PAGES));
+  const endPage = Math.min(totalPages, startPage + maxPages - 1);
+
+  if (totalPages <= 1 && bytes.byteLength <= MAX_CLOUD_PAGE_BYTES && !options.forceSplitSingleOversized) {
     return null;
   }
 
   const baseName = filename.replace(/\.pdf$/i, '') || 'document';
-  const countToProcess = Math.min(totalPages, maxPages);
-  const pageIndices = Array.from({ length: countToProcess }, (_, i) => i + 1);
+  const pageIndices = Array.from({ length: endPage - startPage + 1 }, (_, i) => startPage + i);
 
   const parser = new PDFParse({ data: bytes });
   const textByPage = new Map<number, string>();
@@ -71,12 +87,11 @@ export async function splitMixedPdfToPages(
       textByPage.set(p.num, cleanExtractedPdfText(p.text ?? ''));
     }
 
-    const artifacts: SplitPdfPageArtifact[] = [];
+    const pdfCandidates = new Map<number, SplitPdfPageArtifact>();
+    const rasterNeeded: number[] = [];
+
     for (const pageNum of pageIndices) {
       const pageText = textByPage.get(pageNum) ?? '';
-      let chosen: SplitPdfPageArtifact | null = null;
-
-      // Keep crisp single-page PDF only if it has selectable text and fits Turso cloud DB limit.
       if (pageText.length >= 40) {
         try {
           const singleDoc = await PDFDocument.create();
@@ -84,73 +99,99 @@ export async function splitMixedPdfToPages(
           singleDoc.addPage(copied);
           const singleBytes = Buffer.from(await singleDoc.save());
           if (singleBytes.byteLength <= MAX_CLOUD_PAGE_BYTES) {
-            chosen = {
+            pdfCandidates.set(pageNum, {
               name: `${baseName}-p${pageNum}.pdf`,
               mimeType: 'application/pdf',
               bytes: singleBytes,
               extractedText: pageText,
               pageNumber: pageNum,
               totalPages,
-            };
+            });
+            continue;
           }
         } catch {
-          // Fall through to raster page render
+          // Fall through to batch screenshot render
         }
       }
+      rasterNeeded.push(pageNum);
+    }
 
-      if (!chosen) {
-        const shots = await parser
-          .getScreenshot({
-            partial: [pageNum],
-            desiredWidth: 1200,
-            imageBuffer: true,
-            imageDataUrl: false,
-          })
-          .catch(() => null);
-        const pngData = shots?.pages?.[0]?.data;
-        if (pngData && pngData.length > 0) {
-          const encoded = await encodePngToJpeg(Buffer.from(pngData));
-          chosen = {
-            name: `${baseName}-p${pageNum}${encoded.ext}`,
-            mimeType: encoded.mimeType,
-            bytes: encoded.bytes,
-            extractedText: pageText,
-            pageNumber: pageNum,
-            totalPages,
+    const rasterMap = new Map<number, SplitPdfPageArtifact>();
+    if (rasterNeeded.length > 0) {
+      const shots = await parser
+        .getScreenshot({
+          partial: rasterNeeded,
+          desiredWidth: 1050,
+          imageBuffer: true,
+          imageDataUrl: false,
+        })
+        .catch(() => null);
+
+      const encodedList = await Promise.all(
+        (shots?.pages ?? []).map(async (shot) => {
+          if (!shot?.data || shot.data.length === 0) return null;
+          const encoded = await encodePngToJpeg(Buffer.from(shot.data));
+          return {
+            pageNumber: shot.pageNumber,
+            artifact: {
+              name: `${baseName}-p${shot.pageNumber}${encoded.ext}`,
+              mimeType: encoded.mimeType,
+              bytes: encoded.bytes,
+              extractedText: textByPage.get(shot.pageNumber) ?? '',
+              pageNumber: shot.pageNumber,
+              totalPages,
+            } satisfies SplitPdfPageArtifact,
           };
-        }
+        }),
+      );
+      for (const item of encodedList) {
+        if (item) rasterMap.set(item.pageNumber, item.artifact);
       }
+    }
 
-      if (!chosen) {
-        // Last-resort single-page PDF copy even if sparse text
-        try {
-          const singleDoc = await PDFDocument.create();
-          const [copied] = await singleDoc.copyPages(srcDoc, [pageNum - 1]);
-          singleDoc.addPage(copied);
-          const singleBytes = Buffer.from(await singleDoc.save());
-          chosen = {
-            name: `${baseName}-p${pageNum}.pdf`,
-            mimeType: 'application/pdf',
-            bytes: singleBytes,
-            extractedText: pageText,
-            pageNumber: pageNum,
-            totalPages,
-          };
-        } catch {
-          // Skip unreadable page
-        }
+    const artifacts: SplitPdfPageArtifact[] = [];
+    for (const pageNum of pageIndices) {
+      const chosen = pdfCandidates.get(pageNum) ?? rasterMap.get(pageNum);
+      if (chosen) {
+        artifacts.push(chosen);
+        continue;
       }
-
-      if (chosen) artifacts.push(chosen);
+      try {
+        const singleDoc = await PDFDocument.create();
+        const [copied] = await singleDoc.copyPages(srcDoc, [pageNum - 1]);
+        singleDoc.addPage(copied);
+        const singleBytes = Buffer.from(await singleDoc.save());
+        artifacts.push({
+          name: `${baseName}-p${pageNum}.pdf`,
+          mimeType: 'application/pdf',
+          bytes: singleBytes,
+          extractedText: textByPage.get(pageNum) ?? '',
+          pageNumber: pageNum,
+          totalPages,
+        });
+      } catch {
+        // Skip unreadable page
+      }
     }
 
     if (artifacts.length === 0) return null;
     return {
       pages: artifacts,
       totalPages,
-      truncated: totalPages > maxPages,
+      startPage,
+      endPage,
+      hasMore: endPage < totalPages,
+      truncated: startPage === 1 && endPage < totalPages,
     };
   } finally {
     await parser.destroy().catch(() => undefined);
   }
+}
+
+export async function splitMixedPdfToPages(
+  bytes: Buffer,
+  filename: string,
+  maxPages = DEFAULT_MAX_PAGES,
+): Promise<SplitMixedPdfResult | null> {
+  return splitMixedPdfPageRange(bytes, filename, { startPage: 1, maxPages });
 }

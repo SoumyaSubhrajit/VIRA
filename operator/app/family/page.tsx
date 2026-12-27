@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   ArrowLeft,
   Bell,
@@ -116,7 +116,9 @@ export default function FamilyVaultPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
   const [pendingDrafts, setPendingDrafts] = useState<ExtractedBondDraft[]>([]);
+  const [pendingCategoryFilter, setPendingCategoryFilter] = useState<'all' | FamilyInstrumentCategory>('all');
   const [savingBatch, setSavingBatch] = useState(false);
+  const stopBatchRef = useRef(false);
 
   // Modal state
   const [modalMode, setModalMode] = useState<'draft' | 'manual' | 'inspect' | null>(null);
@@ -161,9 +163,99 @@ export default function FamilyVaultPage() {
     void loadSnapshot(nextMonth);
   };
 
+  const runPagedRangeLoop = async (input: {
+    phase: 'process_staged_range' | 'split_existing_doc';
+    stageId?: string;
+    docId?: string;
+    filename: string;
+    holder?: FamilyHolder;
+    totalHint?: number;
+  }): Promise<number> => {
+    let startPage = 1;
+    let totalExtracted = 0;
+    const batchSize = 3;
+
+    while (!stopBatchRef.current) {
+      const totalSuffix = input.totalHint ? ` of ${input.totalHint}` : '';
+      setUploadProgress(`Extracting pages ${startPage}–${startPage + batchSize - 1}${totalSuffix} (${input.filename})...`);
+      const res = await fetch('/api/family/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phase: input.phase,
+          stageId: input.stageId,
+          docId: input.docId,
+          filename: input.filename,
+          startPage,
+          batchSize,
+          hintHolder: input.holder ?? uploadHolderHint,
+          userNote: uploadNote.trim() || undefined,
+        }),
+      });
+      const json = await parseJsonResponse<{
+        ok?: boolean;
+        drafts?: ExtractedBondDraft[];
+        totalPages?: number;
+        endPage?: number;
+        hasMore?: boolean;
+        error?: string;
+      }>(res);
+      if (!res.ok || !json.ok || !json.drafts) {
+        throw new Error(json.error || `Batch split failed at page ${startPage}.`);
+      }
+      if (json.drafts.length > 0) {
+        setPendingDrafts((prev) => [...prev, ...json.drafts!]);
+        totalExtracted += json.drafts.length;
+      }
+      if (!json.hasMore || stopBatchRef.current) {
+        if (stopBatchRef.current && input.phase === 'process_staged_range' && input.stageId) {
+          await fetch('/api/family/ingest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phase: 'process_staged_range', stageId: input.stageId, cleanup: true }),
+          }).catch(() => undefined);
+        }
+        break;
+      }
+      startPage = (json.endPage ?? startPage + batchSize - 1) + 1;
+      if (json.totalPages) input.totalHint = json.totalPages;
+    }
+
+    return totalExtracted;
+  };
+
+  const handleSplitExistingPolicyPdf = async (policy: FamilyPolicy) => {
+    const pdfDoc = policy.documents.find((d) => d.mimeType === 'application/pdf');
+    if (!pdfDoc || uploading) return;
+    stopBatchRef.current = false;
+    setUploading(true);
+    setUploadProgress(`Preparing pages from ${pdfDoc.originalName}...`);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const count = await runPagedRangeLoop({
+        phase: 'split_existing_doc',
+        docId: pdfDoc.id,
+        filename: pdfDoc.originalName,
+        holder: policy.holder,
+      });
+      setNoticeMsg(
+        stopBatchRef.current
+          ? `Stopped early — extracted ${count} page pics into the review grid below.`
+          : `Extracted & categorized all ${count} pages from ${pdfDoc.originalName}. Review categories below or click Save All.`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not split saved PDF.');
+    } finally {
+      setUploading(false);
+      setUploadProgress('');
+    }
+  };
+
   const handleUploadFiles = async (e: ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files;
     if (!selected || selected.length === 0) return;
+    stopBatchRef.current = false;
     setUploading(true);
     setUploadProgress('');
     setErrorMsg('');
@@ -200,45 +292,81 @@ export default function FamilyVaultPage() {
         };
       };
 
-      // In auto_split mode, upload each selected file individually while preserving
-      // `separateMode: 'auto_split'` so multi-page mixed PDFs split page-by-page server-side.
-      if (compressed.length > 1 && separateMode === 'auto_split') {
-        const list: ExtractedBondDraft[] = [];
+      const stagePdfAndProcessAllPages = async (file: File): Promise<number> => {
+        setUploadProgress(`Uploading ${file.name} to page splitter...`);
+        const stageForm = new FormData();
+        stageForm.append('phase', 'stage_pdf');
+        stageForm.append('files', file);
+        const stageRes = await fetch('/api/family/ingest', { method: 'POST', body: stageForm });
+        const stageJson = await parseJsonResponse<{
+          ok?: boolean;
+          stageId?: string;
+          filename?: string;
+          totalPages?: number;
+          error?: string;
+        }>(stageRes);
+        if (!stageRes.ok || !stageJson.ok || !stageJson.stageId) {
+          throw new Error(stageJson.error || `Could not stage ${file.name}.`);
+        }
+        return runPagedRangeLoop({
+          phase: 'process_staged_range',
+          stageId: stageJson.stageId,
+          filename: stageJson.filename || file.name,
+          totalHint: stageJson.totalPages,
+        });
+      };
+
+      const isPdf = (f: File) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+
+      // In auto_split mode, process each uploaded file individually; multi-page PDFs
+      // automatically run through staged 4-page batches so all pages (e.g. 65 pages) complete.
+      if (separateMode === 'auto_split' && (compressed.length > 1 || isPdf(compressed[0]))) {
+        let addedCount = 0;
+        const singleDraftBuffer: ExtractedBondDraft[] = [];
         const failures: string[] = [];
         const warnings: string[] = [];
+
         for (let i = 0; i < compressed.length; i += 1) {
+          if (stopBatchRef.current) break;
           const file = compressed[i];
-          setUploadProgress(`Reading ${i + 1}/${compressed.length}: ${file.name}`);
           try {
-            const result = await sendIngestRequest([file], 'auto_split');
-            list.push(...result.drafts);
-            if (result.warning) warnings.push(result.warning);
+            if (isPdf(file)) {
+              const count = await stagePdfAndProcessAllPages(file);
+              addedCount += count;
+            } else {
+              setUploadProgress(`Reading ${i + 1}/${compressed.length}: ${file.name}`);
+              const result = await sendIngestRequest([file], 'auto_split');
+              if (compressed.length === 1 && result.drafts.length === 1) {
+                singleDraftBuffer.push(result.drafts[0]);
+              } else {
+                setPendingDrafts((prev) => [...prev, ...result.drafts]);
+                addedCount += result.drafts.length;
+              }
+              if (result.warning) warnings.push(result.warning);
+            }
           } catch (fileErr) {
             failures.push(`${file.name}: ${fileErr instanceof Error ? fileErr.message : 'failed'}`);
           }
         }
-        if (list.length > 1) {
-          setPendingDrafts((prev) => [...prev, ...list]);
+
+        if (singleDraftBuffer.length === 1 && addedCount === 0 && failures.length === 0) {
+          setDraft(singleDraftBuffer[0]);
+          setSelectedPolicy(null);
+          setModalMode('draft');
+        } else if (addedCount > 0) {
           setNoticeMsg(
             [
-              `AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`,
+              stopBatchRef.current
+                ? `Stopped early — extracted ${addedCount} page pics into the review grid below.`
+                : `AI separated ${addedCount} page documents and saved all pics to Cloud DB. Navigate by category or click Save All below.`,
               ...warnings,
             ].join(' '),
           );
-        } else if (list.length === 1) {
-          if (failures.length > 0) {
-            setPendingDrafts((prev) => [...prev, ...list]);
-          } else {
-            setDraft(list[0]);
-            setSelectedPolicy(null);
-            setModalMode('draft');
-          }
-          if (warnings.length > 0) setNoticeMsg(warnings.join(' '));
         }
         if (failures.length > 0) {
           setErrorMsg(failures.join(' | '));
         }
-        if (list.length > 0) setUploadNote('');
+        if (addedCount > 0 || singleDraftBuffer.length > 0) setUploadNote('');
         return;
       }
 
@@ -246,7 +374,7 @@ export default function FamilyVaultPage() {
       if (totalBytes > 4.2 * 1024 * 1024 && compressed.length > 1 && separateMode === 'single') {
         throw new Error('Combined files exceed 4.2 MB in "Combine 1 Doc" mode. Switch to "Separate Each Doc" or upload smaller PDFs.');
       }
-      setUploadProgress(`Splitting & reading ${compressed[0]?.name ?? 'document'}...`);
+      setUploadProgress(`Reading ${compressed[0]?.name ?? 'document'}...`);
       const singleResult = await sendIngestRequest(compressed, separateMode);
       const list = singleResult.drafts;
       if (list.length > 1) {
@@ -436,6 +564,34 @@ export default function FamilyVaultPage() {
       setAsking(false);
     }
   };
+
+  const categoryCounts = useMemo(() => {
+    const counts: Partial<Record<FamilyInstrumentCategory, number>> = {};
+    if (!snapshot) return counts;
+    for (const p of snapshot.policies) {
+      if (holderFilter !== 'All' && p.holder !== holderFilter) continue;
+      counts[p.category] = (counts[p.category] ?? 0) + 1;
+    }
+    return counts;
+  }, [snapshot, holderFilter]);
+
+  const holderScopedCount = useMemo(() => {
+    if (!snapshot) return 0;
+    return snapshot.policies.filter((p) => holderFilter === 'All' || p.holder === holderFilter).length;
+  }, [snapshot, holderFilter]);
+
+  const pendingCategoryCounts = useMemo(() => {
+    const counts: Partial<Record<FamilyInstrumentCategory, number>> = {};
+    for (const item of pendingDrafts) {
+      counts[item.category] = (counts[item.category] ?? 0) + 1;
+    }
+    return counts;
+  }, [pendingDrafts]);
+
+  const filteredPendingDrafts = useMemo(() => {
+    if (pendingCategoryFilter === 'all') return pendingDrafts;
+    return pendingDrafts.filter((item) => item.category === pendingCategoryFilter);
+  }, [pendingDrafts, pendingCategoryFilter]);
 
   const filteredPolicies = useMemo(() => {
     if (!snapshot) return [];
@@ -664,6 +820,18 @@ export default function FamilyVaultPage() {
                 style={{ display: 'none' }}
               />
             </label>
+            {uploading && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  stopBatchRef.current = true;
+                  setUploadProgress('Stopping after current batch...');
+                }}
+              >
+                Stop
+              </button>
+            )}
           </div>
         </section>
 
@@ -676,7 +844,7 @@ export default function FamilyVaultPage() {
                   Separated Documents Ready to Save ({pendingDrafts.length})
                 </h2>
                 <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                  AI categorized each file separately and stored the scan in the cloud DB. Review or save all in one tap.
+                  Inspect each document pic, switch its category or owner if needed, and filter by category before saving.
                 </p>
               </div>
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -684,78 +852,177 @@ export default function FamilyVaultPage() {
                   type="button"
                   className="btn active"
                   onClick={handleSaveAllPendingDrafts}
-                  disabled={savingBatch}
+                  disabled={savingBatch || uploading}
                 >
                   <CheckCircle2 size={14} />
                   <span>{savingBatch ? 'Saving All...' : `Save All ${pendingDrafts.length} to Cloud Vault`}</span>
                 </button>
-                <button type="button" className="btn" onClick={() => setPendingDrafts([])}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setPendingDrafts([]);
+                    setPendingCategoryFilter('all');
+                  }}
+                >
                   Dismiss
                 </button>
               </div>
             </div>
+            <div className={styles.chipRow} style={{ marginBottom: '0.75rem' }}>
+              <button
+                type="button"
+                onClick={() => setPendingCategoryFilter('all')}
+                className={`${styles.chip} ${pendingCategoryFilter === 'all' ? styles.chipActive : ''}`}
+              >
+                All ({pendingDrafts.length})
+              </button>
+              {(Object.entries(FAMILY_CATEGORY_LABELS) as Array<[FamilyInstrumentCategory, string]>).map(([key, label]) => {
+                const count = pendingCategoryCounts[key] ?? 0;
+                if (count === 0) return null;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setPendingCategoryFilter(key)}
+                    className={`${styles.chip} ${pendingCategoryFilter === key ? styles.chipActive : ''}`}
+                  >
+                    {label} ({count})
+                  </button>
+                );
+              })}
+            </div>
             <div style={{ display: 'grid', gap: '0.75rem', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
-              {pendingDrafts.map((item, idx) => (
-                <article
-                  key={`${item.title}-${idx}`}
-                  style={{
-                    border: '1px solid var(--border-default)',
-                    borderRadius: '10px',
-                    padding: '0.85rem',
-                    background: 'var(--bg-inset)',
-                    display: 'grid',
-                    gap: '6px',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                    <span className={styles.badge}>{item.holder} · {FAMILY_CATEGORY_LABELS[item.category]}</span>
-                    <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {item.uploadedDocuments[0]?.originalName}
-                      {item.uploadedDocuments.length > 1 ? ` (+${item.uploadedDocuments.length - 1})` : ''}
-                    </span>
-                  </div>
-                  <strong style={{ fontSize: '13px' }}>{item.title}</strong>
-                  <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                    {item.issuer || 'Authority'} {item.policyNumber ? `· #${item.policyNumber}` : ''}
-                  </div>
-                  <p style={{ fontSize: '12px', lineHeight: 1.4 }}>{item.plainSummary}</p>
-                  <div style={{ display: 'flex', gap: '6px', marginTop: '4px', flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        setDraft(item);
-                        setSelectedPolicy(null);
-                        setModalMode('draft');
-                      }}
-                    >
-                      Edit / Inspect
-                    </button>
-                    <button
-                      type="button"
-                      className="btn active"
-                      onClick={async () => {
-                        setErrorMsg('');
-                        try {
-                          await handleSavePendingDraft(item);
-                          await loadSnapshot(month || snapshot?.month);
-                        } catch (err) {
-                          setErrorMsg(err instanceof Error ? err.message : 'Could not save document.');
-                        }
-                      }}
-                    >
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setPendingDrafts((prev) => prev.filter((d) => d !== item))}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                </article>
-              ))}
+              {filteredPendingDrafts.map((item, idx) => {
+                const previewDoc = item.uploadedDocuments.find((d) => d.mimeType.startsWith('image/'));
+                const docHref = item.uploadedDocuments[0]
+                  ? `/api/family/doc/${encodeURIComponent(item.uploadedDocuments[0].id)}`
+                  : null;
+                return (
+                  <article
+                    key={`${item.uploadedDocuments[0]?.id ?? item.title}-${idx}`}
+                    style={{
+                      border: '1px solid var(--border-default)',
+                      borderRadius: '10px',
+                      padding: '0.85rem',
+                      background: 'var(--bg-inset)',
+                      display: 'grid',
+                      gap: '8px',
+                    }}
+                  >
+                    {previewDoc && docHref && (
+                      <a
+                        href={docHref}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Open full page scan"
+                        style={{
+                          display: 'block',
+                          borderRadius: '8px',
+                          overflow: 'hidden',
+                          border: '1px solid var(--border-default)',
+                          background: '#fff',
+                        }}
+                      >
+                        <img
+                          src={docHref}
+                          alt={previewDoc.originalName}
+                          style={{ width: '100%', height: '165px', objectFit: 'contain', display: 'block' }}
+                        />
+                      </a>
+                    )}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                        {item.uploadedDocuments[0]?.originalName}
+                        {item.uploadedDocuments.length > 1 ? ` (+${item.uploadedDocuments.length - 1} pages)` : ''}
+                      </span>
+                      {docHref && (
+                        <a href={docHref} target="_blank" rel="noreferrer" style={{ fontSize: '11px', color: 'var(--lime)', fontWeight: 600 }}>
+                          Open Full ↗
+                        </a>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '92px 1fr', gap: '6px' }}>
+                      <select
+                        aria-label="Draft Holder"
+                        className={styles.select}
+                        style={{ height: '30px', fontSize: '11px', padding: '0 6px' }}
+                        value={item.holder}
+                        onChange={(e) => {
+                          const nextHolder = e.target.value as FamilyHolder;
+                          setPendingDrafts((prev) =>
+                            prev.map((d) => (d === item ? { ...d, holder: nextHolder } : d)),
+                          );
+                        }}
+                      >
+                        <option value="Mom">Mom</option>
+                        <option value="Dad">Dad</option>
+                        <option value="Joint">Joint</option>
+                      </select>
+                      <select
+                        aria-label="Draft Category"
+                        className={styles.select}
+                        style={{ height: '30px', fontSize: '11px', padding: '0 6px' }}
+                        value={item.category}
+                        onChange={(e) => {
+                          const nextCategory = e.target.value as FamilyInstrumentCategory;
+                          setPendingDrafts((prev) =>
+                            prev.map((d) => (d === item ? { ...d, category: nextCategory } : d)),
+                          );
+                        }}
+                      >
+                        {(Object.entries(FAMILY_CATEGORY_LABELS) as Array<[FamilyInstrumentCategory, string]>).map(
+                          ([catKey, label]) => (
+                            <option key={catKey} value={catKey}>
+                              {label}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                    </div>
+                    <strong style={{ fontSize: '13px' }}>{item.title}</strong>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                      {item.issuer || 'Authority'} {item.policyNumber ? `· #${item.policyNumber}` : ''}
+                    </div>
+                    <p style={{ fontSize: '12px', lineHeight: 1.4 }}>{item.plainSummary}</p>
+                    <div style={{ display: 'flex', gap: '6px', marginTop: '2px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setDraft(item);
+                          setSelectedPolicy(null);
+                          setModalMode('draft');
+                        }}
+                      >
+                        Edit / Inspect
+                      </button>
+                      <button
+                        type="button"
+                        className="btn active"
+                        onClick={async () => {
+                          setErrorMsg('');
+                          try {
+                            await handleSavePendingDraft(item);
+                            await loadSnapshot(month || snapshot?.month);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : 'Could not save document.');
+                          }
+                        }}
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setPendingDrafts((prev) => prev.filter((d) => d !== item))}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           </section>
         )}
@@ -780,19 +1047,23 @@ export default function FamilyVaultPage() {
                   onClick={() => setCategoryFilter('all')}
                   className={`${styles.chip} ${categoryFilter === 'all' ? styles.chipActive : ''}`}
                 >
-                  All
+                  All ({holderScopedCount})
                 </button>
                 {(Object.entries(FAMILY_CATEGORY_LABELS) as Array<[FamilyInstrumentCategory, string]>).map(
-                  ([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setCategoryFilter(key)}
-                      className={`${styles.chip} ${categoryFilter === key ? styles.chipActive : ''}`}
-                    >
-                      {label}
-                    </button>
-                  ),
+                  ([key, label]) => {
+                    const count = categoryCounts[key] ?? 0;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setCategoryFilter(key)}
+                        className={`${styles.chip} ${categoryFilter === key ? styles.chipActive : ''}`}
+                      >
+                        {label}
+                        {count > 0 ? ` (${count})` : ''}
+                      </button>
+                    );
+                  },
                 )}
               </div>
 
@@ -852,6 +1123,56 @@ export default function FamilyVaultPage() {
                         <p style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.45 }}>
                           {p.plainSummary.length > 180 ? `${p.plainSummary.slice(0, 180)}...` : p.plainSummary}
                         </p>
+                      )}
+
+                      {p.documents.some((d) => d.mimeType.startsWith('image/')) && (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
+                          {p.documents
+                            .filter((d) => d.mimeType.startsWith('image/'))
+                            .slice(0, 4)
+                            .map((doc) => {
+                              const href = `/api/family/doc/${encodeURIComponent(doc.id)}`;
+                              return (
+                                <a
+                                  key={doc.id}
+                                  href={href}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={doc.originalName}
+                                  style={{
+                                    display: 'block',
+                                    width: '64px',
+                                    height: '48px',
+                                    borderRadius: '6px',
+                                    overflow: 'hidden',
+                                    border: '1px solid var(--border-default)',
+                                    background: '#fff',
+                                  }}
+                                >
+                                  <img
+                                    src={href}
+                                    alt={doc.originalName}
+                                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                                  />
+                                </a>
+                              );
+                            })}
+                        </div>
+                      )}
+
+                      {p.documents.some((d) => d.mimeType === 'application/pdf') && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={uploading}
+                            style={{ height: '28px', padding: '0 10px', fontSize: '11px' }}
+                            onClick={() => void handleSplitExistingPolicyPdf(p)}
+                          >
+                            <Sparkles size={12} />
+                            <span>{uploading ? (uploadProgress || 'Splitting...') : 'Split PDF Pages into Categorized Pics'}</span>
+                          </button>
+                        </div>
                       )}
 
                       <div className={styles.policyMetrics}>

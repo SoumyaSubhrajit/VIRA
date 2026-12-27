@@ -32,6 +32,8 @@ const storage = require('../lib/family/storage.ts');
 const ai = require('../lib/family/ai.ts');
 const pdfSplit = require('../lib/family/pdfSplit.ts');
 const types = require('../lib/family/types.ts');
+const openaiRouter = require('../lib/ai/openai.ts');
+const ollamaClient = require('../lib/ai/ollama.ts');
 
 async function main() {
   const originalFetch = global.fetch;
@@ -256,7 +258,53 @@ async function main() {
       global.fetch = failFetch2;
     }
 
-    console.log('PASS: Turso cloud document storage, Aadhaar/PAN/Bank/Official categories, mixed PDF page splitting, 3-PDF fallback, and blob cleanup verified.');
+    // 7. Verify smart LLM router uses local Ollama ($0) for large text prompts before OpenAI
+    const savedFetchForOllama = global.fetch;
+    process.env.OLLAMA_FORCE_LOCAL = '1';
+    ollamaClient.resetOllamaCacheForTest();
+    let hitOpenAiCount = 0;
+    let hitOllamaCount = 0;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/api/tags')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ models: [{ name: 'qwen3:4b' }] }),
+        };
+      }
+      if (u.endsWith('/api/chat')) {
+        hitOllamaCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            message: { content: JSON.stringify({ routedTo: 'local_ollama', cost: 0 }) },
+          }),
+        };
+      }
+      if (u.includes('api.openai.com')) {
+        hitOpenAiCount += 1;
+      }
+      throw new Error(`Unexpected URL ${u}`);
+    };
+    try {
+      const largeText = 'Bank Statement & Govt Bond Line\n'.repeat(120); // > 2,200 chars
+      const routed = await openaiRouter.callOpenAIJson({
+        system: 'Return JSON',
+        user: largeText,
+      });
+      assert.equal(routed.routedTo, 'local_ollama');
+      assert.equal(routed.cost, 0);
+      assert.equal(hitOllamaCount, 1);
+      assert.equal(hitOpenAiCount, 0, 'Large text prompt should stay local on Ollama without spending OpenAI quota');
+    } finally {
+      global.fetch = savedFetchForOllama;
+      delete process.env.OLLAMA_FORCE_LOCAL;
+      ollamaClient.resetOllamaCacheForTest();
+    }
+
+    console.log('PASS: Turso cloud storage, Aadhaar/PAN/Bank/Official categories, mixed PDF splitting, local Ollama routing, and blob cleanup verified.');
   } finally {
     global.fetch = originalFetch;
     delete process.env.VERCEL;
