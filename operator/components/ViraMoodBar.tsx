@@ -2,7 +2,9 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Flame, HeartHandshake, Mail, ShieldAlert, Sparkles } from 'lucide-react';
+import { Flame, HeartHandshake, Mail, MessageCircle, Send, ShieldAlert, Sparkles } from 'lucide-react';
+import type { AppActivityPulse } from '@/lib/monitoring/inactivity';
+import type { MonitoringAlert } from '@/lib/monitoring/monitor';
 import type { ViraMoodReport, ViraMoodState } from '@/lib/vira/types';
 
 interface ViraMoodBarProps {
@@ -10,6 +12,12 @@ interface ViraMoodBarProps {
   onMoodUpdated?: (mood: ViraMoodReport) => void;
   compact?: boolean;
 }
+
+const QUICK_CHECKIN_REPLIES = [
+  'Long office day — back tonight',
+  'Taking care of Mom today',
+  'Give me 1 quick 5-min reset',
+];
 
 const MODE_OPTIONS: Array<{ value: ViraMoodState | 'auto'; label: string }> = [
   { value: 'auto', label: 'Live Auto (Real Data)' },
@@ -23,6 +31,11 @@ const MODE_OPTIONS: Array<{ value: ViraMoodState | 'auto'; label: string }> = [
 export default function ViraMoodBar({ externalMood, onMoodUpdated, compact = false }: ViraMoodBarProps) {
   const [mood, setMood] = useState<ViraMoodReport | null>(externalMood ?? null);
   const [switching, setSwitching] = useState(false);
+  const [activityPulse, setActivityPulse] = useState<AppActivityPulse | null>(null);
+  const [inactivityAlert, setInactivityAlert] = useState<MonitoringAlert | null>(null);
+  const [replyInput, setReplyInput] = useState('');
+  const [replying, setReplying] = useState(false);
+  const [assistantFollowUp, setAssistantFollowUp] = useState('');
 
   useEffect(() => {
     if (externalMood) {
@@ -35,7 +48,14 @@ export default function ViraMoodBar({ externalMood, onMoodUpdated, compact = fal
     try {
       const res = await fetch('/api/monitoring', { cache: 'no-store' });
       if (!res.ok) return;
-      const data = (await res.json()) as { mood?: ViraMoodReport };
+      const data = (await res.json()) as {
+        mood?: ViraMoodReport;
+        activityPulse?: AppActivityPulse;
+        alerts?: MonitoringAlert[];
+      };
+      if (data.activityPulse) setActivityPulse(data.activityPulse);
+      const alertHit = (data.alerts ?? []).find((a) => a.kind === 'inactivity' && !a.dismissed) ?? null;
+      setInactivityAlert(alertHit);
       if (data.mood) {
         setMood(data.mood);
         document.documentElement.dataset.viraMood = data.mood.state;
@@ -47,10 +67,33 @@ export default function ViraMoodBar({ externalMood, onMoodUpdated, compact = fal
   }, [onMoodUpdated]);
 
   useEffect(() => {
-    if (!externalMood) {
-      void loadMood();
+    void loadMood();
+  }, [loadMood]);
+
+  const handleCheckInReply = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || replying) return;
+    setReplying(true);
+    try {
+      const res = await fetch('/api/monitoring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'reply_checkin', replyText: trimmed }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          assistantReply?: string;
+          snapshot?: { activityPulse?: AppActivityPulse; alerts?: MonitoringAlert[] };
+        };
+        if (data.assistantReply) setAssistantFollowUp(data.assistantReply);
+        setReplyInput('');
+        setInactivityAlert(null);
+        if (data.snapshot?.activityPulse) setActivityPulse(data.snapshot.activityPulse);
+      }
+    } finally {
+      setReplying(false);
     }
-  }, [externalMood, loadMood]);
+  };
 
   const handleModeChange = async (value: ViraMoodState | 'auto') => {
     setSwitching(true);
@@ -302,6 +345,104 @@ export default function ViraMoodBar({ externalMood, onMoodUpdated, compact = fal
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {(inactivityAlert || assistantFollowUp || (activityPulse && activityPulse.tier !== 'active')) && (
+        <div
+          style={{
+            borderTop: '1px solid rgba(15, 23, 42, 0.08)',
+            paddingTop: '0.65rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 700, color: '#0F172A' }}>
+              <MessageCircle size={14} color={mood.accentHex} />
+              <span>
+                {inactivityAlert?.title ||
+                  (activityPulse?.hoursSilent != null
+                    ? `Quiet for ${Math.round(activityPulse.hoursSilent)}h — VERA Check-In`
+                    : 'Quiet Today — VERA Check-In')}
+              </span>
+            </div>
+            {activityPulse && (
+              <span style={{ fontSize: '11px', color: '#475569' }}>{activityPulse.summaryLine}</span>
+            )}
+          </div>
+
+          <div style={{ fontSize: '12.5px', lineHeight: 1.5, color: '#1E293B' }}>
+            {assistantFollowUp ||
+              inactivityAlert?.body ||
+              "Hey — haven't seen any activity logged in the app yet. Long day at office or busy with Mom? Reply here so I adjust tonight's plan."}
+          </div>
+
+          {!assistantFollowUp && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+              {QUICK_CHECKIN_REPLIES.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={replying}
+                  onClick={() => void handleCheckInReply(preset)}
+                  className="btn"
+                  style={{
+                    height: '28px',
+                    padding: '0 10px',
+                    fontSize: '11px',
+                    borderRadius: '999px',
+                    background: 'rgba(255,255,255,0.78)',
+                    borderColor: 'rgba(15,23,42,0.14)',
+                    color: '#0F172A',
+                  }}
+                >
+                  {preset}
+                </button>
+              ))}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleCheckInReply(replyInput);
+                }}
+                style={{ display: 'inline-flex', gap: '4px', alignItems: 'center', flex: '1 1 200px' }}
+              >
+                <input
+                  value={replyInput}
+                  onChange={(e) => setReplyInput(e.target.value)}
+                  placeholder="Tell VERA what's going on..."
+                  style={{
+                    height: '28px',
+                    flex: 1,
+                    minWidth: '140px',
+                    borderRadius: '999px',
+                    border: '1px solid rgba(15,23,42,0.15)',
+                    background: 'rgba(255,255,255,0.9)',
+                    padding: '0 10px',
+                    fontSize: '11.5px',
+                    color: '#0F172A',
+                  }}
+                />
+                <button
+                  type="submit"
+                  disabled={replying || !replyInput.trim()}
+                  className="btn"
+                  style={{
+                    height: '28px',
+                    padding: '0 10px',
+                    fontSize: '11px',
+                    borderRadius: '999px',
+                    background: mood.accentHex,
+                    borderColor: mood.accentHex,
+                    color: '#FFFFFF',
+                  }}
+                >
+                  <Send size={11} />
+                </button>
+              </form>
+            </div>
+          )}
         </div>
       )}
     </section>

@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { dispatchFamilyReminders } from '@/lib/family/reminders';
 import { dispatchFinanceEmail } from '@/lib/finance/email';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
+import { replyToInactivityCheckIn } from '@/lib/monitoring/inactivity';
 import {
   dismissMonitoringAlert,
   getMonitoringSnapshot,
+  runInactivityWatchdog,
   runMonitoringTick,
 } from '@/lib/monitoring/monitor';
 import { dispatchDueReminders } from '@/lib/scheduler/reminders';
@@ -31,6 +33,8 @@ export async function POST(request: NextRequest) {
       action?: string;
       alertId?: string;
       state?: string;
+      replyText?: string;
+      sendEmail?: boolean;
     };
 
     if (body.action === 'dismiss' && body.alertId) {
@@ -78,6 +82,21 @@ export async function POST(request: NextRequest) {
         snapshot: { ...snapshot, mood },
         mood,
       });
+    }
+
+    if (body.action === 'reply_checkin' && body.replyText?.trim()) {
+      const result = await replyToInactivityCheckIn(body.replyText);
+      const snapshot = await getMonitoringSnapshot();
+      return NextResponse.json({ ok: true, ...result, snapshot });
+    }
+
+    if (body.action === 'check_inactivity_now') {
+      const watchdog = await runInactivityWatchdog(new Date(), {
+        force: true,
+        sendEmail: body.sendEmail === true,
+      });
+      const snapshot = await getMonitoringSnapshot();
+      return NextResponse.json({ ok: true, watchdog, snapshot });
     }
 
     return NextResponse.json({ error: 'Invalid action.' }, { status: 400 });

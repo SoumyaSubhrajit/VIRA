@@ -16,12 +16,18 @@ import { getWarRoomSnapshot } from '@/lib/planner/db';
 import { isTechRadarStale, refreshTechRadar } from '@/lib/radar/techRadar';
 import { getSchedulerDb, getTasksForDate } from '@/lib/scheduler/db';
 import { refreshMarketIntel } from '@/lib/vira/market';
-import { listMarketIntel } from '@/lib/vira/memory';
+import { listMarketIntel, saveViraMessage } from '@/lib/vira/memory';
 import { getViraMoodReport } from '@/lib/vira/mood';
 import type { ViraMoodReport } from '@/lib/vira/types';
+import {
+  buildInactivityEmailInput,
+  composeHumanCheckIn,
+  computeAppActivityPulse,
+  type AppActivityPulse,
+} from './inactivity';
 
 export type AlertSeverity = 'info' | 'warning' | 'priority';
-export type AlertKind = 'budget' | 'career' | 'briefing' | 'system';
+export type AlertKind = 'budget' | 'career' | 'briefing' | 'inactivity' | 'system';
 
 export interface MonitoringAlert {
   id: string;
@@ -48,6 +54,7 @@ export interface MonitoringSnapshot {
   careerStreak: CareerStreakSummary;
   alerts: MonitoringAlert[];
   mood?: ViraMoodReport;
+  activityPulse?: AppActivityPulse;
 }
 
 type AlertRow = {
@@ -314,6 +321,64 @@ export async function runBackgroundIntelSweep(now = new Date()): Promise<{
   return { radarRefreshed, alertsCreated };
 }
 
+export async function runInactivityWatchdog(
+  now = new Date(),
+  options?: {
+    force?: boolean;
+    sendEmail?: boolean;
+    mood?: ViraMoodReport | null;
+  },
+): Promise<{
+  triggered: boolean;
+  tier: AppActivityPulse['tier'];
+  emailSent: boolean;
+  postedToChat: boolean;
+  pulse: AppActivityPulse;
+}> {
+  await ensureMonitoringTables();
+  const pulse = await computeAppActivityPulse(now);
+  if (pulse.tier === 'active' && !options?.force) {
+    return { triggered: false, tier: pulse.tier, emailSent: false, postedToChat: false, pulse };
+  }
+
+  const { dateKey: today } = istParts(now);
+  const tierKey = pulse.tier === 'active' && options?.force ? `manual:${now.toISOString().slice(0, 16)}` : pulse.tier;
+  const dedupeKey = `inactivity:${today}:${tierKey}`;
+
+  const mood = options?.mood ?? (await getViraMoodReport({ generateRewards: false, now }).catch(() => null));
+  const checkIn = await composeHumanCheckIn(pulse, mood, now);
+  const emailPayload = buildInactivityEmailInput(checkIn, pulse, mood, now);
+
+  const alertRes = await createAlertIfNew({
+    kind: 'inactivity',
+    severity: pulse.tier === 'silent_72h' ? 'priority' : 'warning',
+    title: checkIn.headline,
+    body: checkIn.message,
+    dedupeKey,
+    sendEmail: options?.sendEmail ?? true,
+    emailSubject: emailPayload.subject,
+    emailInput: emailPayload.email,
+  });
+
+  let postedToChat = false;
+  if (alertRes.created) {
+    await saveViraMessage({
+      role: 'assistant',
+      content: checkIn.message,
+      executedActions: ['proactive_inactivity_checkin'],
+    }).catch(() => null);
+    postedToChat = true;
+  }
+
+  return {
+    triggered: true,
+    tier: pulse.tier,
+    emailSent: alertRes.emailSent,
+    postedToChat,
+    pulse,
+  };
+}
+
 export async function runMonitoringTick(
   now = new Date(),
   options?: { includeBackgroundIntel?: boolean },
@@ -565,6 +630,16 @@ export async function runMonitoringTick(
     }
   }
 
+  // 4. Cross-App Inactivity Watchdog (auto-detect quiet days & multi-day silence regardless of streak)
+  try {
+    const watchdog = await runInactivityWatchdog(now, { mood, sendEmail: true });
+    if (watchdog.triggered && watchdog.postedToChat) {
+      alertsCreated += 1;
+    }
+  } catch (err) {
+    console.error('[monitoring] inactivity watchdog failed:', err);
+  }
+
   if (options?.includeBackgroundIntel) {
     const bg = await runBackgroundIntelSweep(now);
     radarRefreshed = bg.radarRefreshed;
@@ -607,13 +682,14 @@ export async function runMonitoringTick(
 export async function getMonitoringSnapshot(): Promise<MonitoringSnapshot> {
   await ensureMonitoringTables();
   const db = await getSchedulerDb();
-  const [hb, alertRows, roadmap, mood] = await Promise.all([
+  const [hb, alertRows, roadmap, mood, activityPulse] = await Promise.all([
     db.get<HeartbeatRow>("SELECT * FROM monitoring_heartbeats WHERE id = 'global'"),
     db.all<AlertRow>(
       'SELECT * FROM monitoring_alerts WHERE dismissed = 0 ORDER BY created_at DESC LIMIT 15',
     ),
     getCareerRoadmap().catch(() => null),
     getViraMoodReport({ generateRewards: false }).catch(() => undefined),
+    computeAppActivityPulse().catch(() => undefined),
   ]);
 
   let subsystems: Record<string, unknown> = {};
@@ -635,6 +711,7 @@ export async function getMonitoringSnapshot(): Promise<MonitoringSnapshot> {
     subsystems,
     careerStreak,
     mood,
+    activityPulse,
     alerts: alertRows.map((row) => ({
       id: row.id,
       kind: row.kind,
