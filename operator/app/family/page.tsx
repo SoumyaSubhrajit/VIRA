@@ -113,6 +113,7 @@ export default function FamilyVaultPage() {
   const [uploadHolderHint, setUploadHolderHint] = useState<FamilyHolder>('Mom');
   const [uploadNote, setUploadNote] = useState('');
   const [separateMode, setSeparateMode] = useState<'auto_split' | 'single'>('auto_split');
+  const [autoSaveToVault, setAutoSaveToVault] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
   const [pendingDrafts, setPendingDrafts] = useState<ExtractedBondDraft[]>([]);
@@ -177,7 +178,9 @@ export default function FamilyVaultPage() {
 
     while (!stopBatchRef.current) {
       const totalSuffix = input.totalHint ? ` of ${input.totalHint}` : '';
-      setUploadProgress(`Extracting pages ${startPage}–${startPage + batchSize - 1}${totalSuffix} (${input.filename})...`);
+      setUploadProgress(
+        `${autoSaveToVault ? 'Auto-filing' : 'Extracting'} pages ${startPage}–${startPage + batchSize - 1}${totalSuffix} (${input.filename})...`,
+      );
       const res = await fetch('/api/family/ingest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -190,11 +193,13 @@ export default function FamilyVaultPage() {
           batchSize,
           hintHolder: input.holder ?? uploadHolderHint,
           userNote: uploadNote.trim() || undefined,
+          autoSave: autoSaveToVault,
         }),
       });
       const json = await parseJsonResponse<{
         ok?: boolean;
         drafts?: ExtractedBondDraft[];
+        savedCount?: number;
         totalPages?: number;
         endPage?: number;
         hasMore?: boolean;
@@ -203,7 +208,10 @@ export default function FamilyVaultPage() {
       if (!res.ok || !json.ok || !json.drafts) {
         throw new Error(json.error || `Batch split failed at page ${startPage}.`);
       }
-      if (json.drafts.length > 0) {
+      if (autoSaveToVault && (json.savedCount ?? 0) > 0) {
+        totalExtracted += json.savedCount ?? 0;
+        await loadSnapshot(month || snapshot?.month);
+      } else if (json.drafts.length > 0) {
         setPendingDrafts((prev) => [...prev, ...json.drafts!]);
         totalExtracted += json.drafts.length;
       }
@@ -786,6 +794,27 @@ export default function FamilyVaultPage() {
               <option value="auto_split">Separate Each Doc (Mixed Set)</option>
               <option value="single">Combine 1 Doc (Front &amp; Back)</option>
             </select>
+
+            {separateMode === 'auto_split' && (
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  fontSize: '12px',
+                  color: 'var(--text-primary)',
+                  cursor: 'pointer',
+                  padding: '0 6px',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={autoSaveToVault}
+                  onChange={(e) => setAutoSaveToVault(e.target.checked)}
+                />
+                <span>Auto-file directly into categories</span>
+              </label>
+            )}
 
             <input
               className={styles.input}

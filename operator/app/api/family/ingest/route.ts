@@ -3,7 +3,12 @@ import fs from 'fs/promises';
 import path from 'path';
 import { NextRequest, NextResponse } from 'next/server';
 import { analyzeBatchDocuments, extractPdfText, type InputUploadFile } from '@/lib/family/ai';
-import { attachDocumentsToPolicy, familyDocsDirectory, getFamilyDocumentById } from '@/lib/family/db';
+import {
+  attachDocumentsToPolicy,
+  createFamilyPolicy,
+  familyDocsDirectory,
+  getFamilyDocumentById,
+} from '@/lib/family/db';
 import { countPdfPages, splitMixedPdfPageRange, type SplitPdfPageArtifact } from '@/lib/family/pdfSplit';
 import { isSupportedFamilyDocMime, readFamilyFileStream, storeFamilyFile } from '@/lib/family/storage';
 import type { ExtractedBondDraft, FamilyDocument, FamilyHolder } from '@/lib/family/types';
@@ -82,13 +87,46 @@ async function storeAndAnalyzeArtifacts(input: {
     preExtractedText: pageItem.extractedText,
   }));
 
-  return analyzeBatchDocuments({
+  const drafts = await analyzeBatchDocuments({
     files: parsedFiles,
     uploadedDocuments: uploadedDocs,
     hintHolder: input.hintHolder,
     userNote: input.userNote || undefined,
     separateMode: 'auto_split',
   });
+  return drafts;
+}
+
+async function autoSaveDraftsToVault(drafts: ExtractedBondDraft[]) {
+  const saved = [];
+  for (const item of drafts) {
+    const policy = await createFamilyPolicy({
+      holder: item.holder,
+      category: item.category,
+      title: item.title,
+      issuer: item.issuer,
+      policyNumber: item.policyNumber,
+      nominee: item.nominee,
+      principalAmount: item.principalAmount,
+      currentValue: item.currentValue,
+      sumAssured: item.sumAssured,
+      maturityAmount: item.maturityAmount,
+      premiumAmount: item.premiumAmount,
+      premiumFrequency: item.premiumFrequency,
+      interestRate: item.interestRate,
+      startDate: item.startDate,
+      nextDueDate: item.nextDueDate,
+      maturityDate: item.maturityDate,
+      status: item.status,
+      plainSummary: item.plainSummary,
+      earlyExitRules: item.earlyExitRules,
+      claimChecklist: item.claimChecklist,
+      rawExtractedText: item.rawExtractedText,
+      attachDocumentIds: item.uploadedDocuments.map((d) => d.id),
+    });
+    saved.push(policy);
+  }
+  return saved;
 }
 
 async function handleJsonBatchPhase(request: NextRequest) {
@@ -101,6 +139,7 @@ async function handleJsonBatchPhase(request: NextRequest) {
     batchSize?: number;
     hintHolder?: string;
     userNote?: string;
+    autoSave?: boolean;
     cleanup?: boolean;
   };
 
@@ -108,6 +147,7 @@ async function handleJsonBatchPhase(request: NextRequest) {
   const userNote = String(body.userNote ?? '').trim();
   const startPage = Math.max(1, Number(body.startPage ?? 1) || 1);
   const batchSize = Math.max(1, Math.min(8, Number(body.batchSize ?? 4) || 4));
+  const autoSave = Boolean(body.autoSave);
 
   if (body.phase === 'process_staged_range') {
     const stageId = String(body.stageId ?? '').trim();
@@ -141,6 +181,7 @@ async function handleJsonBatchPhase(request: NextRequest) {
       hintHolder,
       userNote: userNote || undefined,
     });
+    const savedPolicies = autoSave ? await autoSaveDraftsToVault(drafts) : [];
 
     if (!split.hasMore) {
       await fs.unlink(stagedPath).catch(() => undefined);
@@ -149,6 +190,7 @@ async function handleJsonBatchPhase(request: NextRequest) {
     return NextResponse.json({
       ok: true,
       drafts,
+      savedCount: savedPolicies.length,
       totalPages: split.totalPages,
       startPage: split.startPage,
       endPage: split.endPage,
@@ -182,9 +224,11 @@ async function handleJsonBatchPhase(request: NextRequest) {
       hintHolder,
       userNote: userNote || undefined,
     });
+    const savedPolicies = autoSave ? await autoSaveDraftsToVault(drafts) : [];
     return NextResponse.json({
       ok: true,
       drafts,
+      savedCount: savedPolicies.length,
       totalPages: split.totalPages,
       startPage: split.startPage,
       endPage: split.endPage,

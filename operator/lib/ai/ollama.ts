@@ -153,6 +153,7 @@ export async function callLocalOllamaChat(options: OllamaChatOptions): Promise<s
     keep_alive: '15m',
     options: {
       temperature: options.temperature ?? 0.15,
+      repeat_penalty: 1.18,
       ...(options.maxTokens ? { num_predict: options.maxTokens } : {}),
     },
     messages: [

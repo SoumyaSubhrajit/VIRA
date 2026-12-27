@@ -292,15 +292,15 @@ Categorization Rules:
   // 1. Try local Ollama FIRST ($0 cost) when either a vision model is installed
   //    or local PDF/Windows-OCR extraction produced readable text (>= 25 chars).
   if (ollamaCaps.available) {
-    const localSystemPrompt = `Classify this Indian family/official document into strict JSON. Be concise (skip transcribing full raw text).
-Schema:
+    const localSystemPrompt = `Classify ONE scanned Indian family/official document page from its OCR text. Never copy an example word if it is not present in the OCR text.
+Return strict JSON:
 {
   "holder": "Mom" | "Dad" | "Joint",
   "category": "identity_kyc" | "bank_account" | "official_doc" | "health_insurance" | "life_insurance" | "govt_bond" | "post_office" | "fd_rd" | "pension_govt" | "other",
-  "title": "Short clear title (e.g. 'Mom Aadhaar Card', 'PAN Card', 'SBI Passbook', 'Official Office Order')",
-  "issuer": "Authority or Bank name",
-  "policyNumber": "PAN/Aadhaar/Account/IFSC/Policy/Order number or empty string",
-  "nominee": "Nominee if shown else empty string",
+  "title": "<Exact short document title matching THIS OCR text ONLY>",
+  "issuer": "<Bank, Authority, Insurer, or Govt Department seen in OCR>",
+  "policyNumber": "<ID/PAN/Aadhaar/Account/IFSC/Policy/Memo number seen in OCR or empty string>",
+  "nominee": "<Nominee name if visible else empty string>",
   "principalAmount": 0,
   "currentValue": 0,
   "sumAssured": 0,
@@ -312,9 +312,15 @@ Schema:
   "nextDueDate": "YYYY-MM-DD or empty",
   "maturityDate": "YYYY-MM-DD or empty",
   "status": "active",
-  "plainSummary": "1-2 short clear sentences explaining what this document is."
+  "plainSummary": "<1-2 concise factual sentences describing ONLY what appears in this page>"
 }
-Rules: Aadhaar/PAN/Voter/Passport -> "identity_kyc" & "none". Bank/Passbook/Cheque/IFSC -> "bank_account" & "none". Official letters/govt orders/service memos -> "official_doc" & "none". LIC -> "life_insurance". Health/Mediclaim/CGHS -> "health_insurance". RBI/SGB/Bond -> "govt_bond". Post Office -> "post_office". Default holder to ${input.hintHolder ?? 'Mom'}.`;
+Classification rules:
+- Use "identity_kyc" ONLY for Aadhaar, UIDAI, PAN, Income Tax Card, Passport, Voter ID, Driving License.
+- Use "bank_account" for passbooks, bank statements, IFSC/MICR, cheques, savings/current accounts.
+- Use "official_doc" for government orders, service books, appointment/promotion memos, office letters, certificates, affidavits, property/legal deeds.
+- Use "life_insurance" for LIC or life policies; "health_insurance" for mediclaim/CGHS/hospital insurance.
+- Use "govt_bond" for RBI/SGB/govt bonds; "post_office" for MIS/SCSS/NSC/KVP/PPF; "fd_rd" for fixed/recurring deposits; "pension_govt" for PPO/pension/GPF.
+- Infer holder from gender/title prefixes (Smt/Mrs/Devi -> Mom; Shri/Mr/Sri -> Dad) or default to ${input.hintHolder ?? 'Mom'}.`;
 
     try {
       if (ollamaCaps.bestVisionModel && imageParts.length > 0) {
@@ -416,6 +422,33 @@ Rules: Aadhaar/PAN/Voter/Passport -> "identity_kyc" & "none". Bank/Passbook/Cheq
   const freqRaw = String(parsed.premiumFrequency ?? 'yearly') as PremiumFrequency;
   const statusRaw = String(parsed.status ?? 'active') as PolicyStatus;
 
+  let resolvedCategory: FamilyInstrumentCategory = VALID_CATEGORIES.has(catRaw) ? catRaw : 'other';
+  let resolvedTitle = String(parsed.title ?? '').trim() || input.files[0]?.name || 'Family Bond / Policy';
+  const lowOcr = combinedText.toLowerCase();
+
+  // Guard against small local models defaulting non-Aadhaar pages to "Aadhaar Card" / "identity_kyc"
+  const mentionsAadhaar = /aadhaar|aadhar|uidai|unique identification/.test(lowOcr);
+  const mentionsPan = /permanent account|income tax department/.test(lowOcr);
+  const mentionsKyc =
+    mentionsAadhaar || mentionsPan || /\bpassport\b|\bvoter\b|\belection commission\b|\bdriving licen/.test(lowOcr);
+
+  if (resolvedCategory === 'identity_kyc' && !mentionsKyc && realTextChars >= 25) {
+    const fallbackCat = inferFallbackCategory(input.files[0]?.name ?? '', combinedText);
+    if (fallbackCat !== 'identity_kyc') {
+      resolvedCategory = fallbackCat;
+    }
+  }
+  if (/aadhaar/i.test(resolvedTitle) && !mentionsAadhaar && realTextChars >= 25) {
+    if (mentionsPan) {
+      resolvedTitle = `${VALID_HOLDERS.has(holderRaw) ? holderRaw : (input.hintHolder ?? 'Mom')} PAN Card`;
+    } else {
+      const cleanName = (input.files[0]?.name ?? 'Document').replace(/\.[^.]+$/, '');
+      resolvedTitle = String(parsed.issuer ?? '').trim()
+        ? `${String(parsed.issuer).trim()} (${cleanName})`
+        : cleanName;
+    }
+  }
+
   const safeNum = (v: unknown) => {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? n : 0;
@@ -427,8 +460,8 @@ Rules: Aadhaar/PAN/Voter/Passport -> "identity_kyc" & "none". Bank/Passbook/Cheq
 
   return {
     holder: VALID_HOLDERS.has(holderRaw) ? holderRaw : (input.hintHolder ?? 'Mom'),
-    category: VALID_CATEGORIES.has(catRaw) ? catRaw : 'other',
-    title: String(parsed.title ?? '').trim() || input.files[0]?.name || 'Family Bond / Policy',
+    category: resolvedCategory,
+    title: resolvedTitle,
     issuer: String(parsed.issuer ?? '').trim(),
     policyNumber: String(parsed.policyNumber ?? '').trim(),
     nominee: String(parsed.nominee ?? '').trim(),
