@@ -1,9 +1,9 @@
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
-  // pdf-parse loads its worker relative to its installed package at runtime.
-  // Keeping it external prevents the production bundler from separating them.
-  serverExternalPackages: ['pdf-parse'],
+  // pdf-parse loads pdfjs-dist and @napi-rs/canvas at runtime; keeping them external
+  // prevents production bundler chunks from breaking worker or native asset paths.
+  serverExternalPackages: ['pdf-parse', 'pdfjs-dist', '@napi-rs/canvas'],
   async headers() {
     return [
       {

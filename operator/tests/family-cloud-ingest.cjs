@@ -5,6 +5,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const ts = require('typescript');
+const { PDFDocument } = require('pdf-lib');
 
 const root = path.resolve(__dirname, '..');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vira-family-cloud-test-'));
@@ -167,7 +168,39 @@ async function main() {
     await familyDb.deleteFamilyPolicy(created.id);
     assert.equal(await familyDb.getFamilyDocumentBlob(docs[2].id), null, 'Deleting policy must delete cloud blob');
 
-    console.log('PASS: Turso cloud document storage, Aadhaar/PAN/Bank categories, mixed batch separation, and blob cleanup verified.');
+    // 5. Verify blank/scanned PDF strips "-- 1 of 1 --" page marker & OpenAI failure falls back gracefully for 3 PDFs
+    const blankDoc = await PDFDocument.create();
+    blankDoc.addPage([300, 300]);
+    const blankPdfBytes = Buffer.from(await blankDoc.save());
+    const blankText = await ai.extractPdfText(blankPdfBytes);
+    assert.equal(blankText, '', 'Scanned/blank PDF should yield empty string without "-- 1 of 1 --" marker');
+
+    const failFetchSaved = global.fetch;
+    global.fetch = async () => ({
+      ok: false,
+      status: 429,
+      text: async () => 'quota exceeded',
+    });
+    try {
+      const pdfFallbackDrafts = await ai.analyzeBatchDocuments({
+        files: [
+          { name: 'mom_aadhaar_scan.pdf', mimeType: 'application/pdf', bytes: blankPdfBytes, preExtractedText: '' },
+          { name: 'mom_pan_scan.pdf', mimeType: 'application/pdf', bytes: blankPdfBytes, preExtractedText: '' },
+          { name: 'mom_sbi_passbook.pdf', mimeType: 'application/pdf', bytes: blankPdfBytes, preExtractedText: '' },
+        ],
+        uploadedDocuments: docs,
+        hintHolder: 'Mom',
+        separateMode: 'auto_split',
+      });
+      assert.equal(pdfFallbackDrafts.length, 3);
+      assert.equal(pdfFallbackDrafts[0].category, 'identity_kyc');
+      assert.equal(pdfFallbackDrafts[1].category, 'identity_kyc');
+      assert.equal(pdfFallbackDrafts[2].category, 'bank_account');
+    } finally {
+      global.fetch = failFetchSaved;
+    }
+
+    console.log('PASS: Turso cloud document storage, Aadhaar/PAN/Bank categories, mixed batch separation, 3-PDF fallback, and blob cleanup verified.');
   } finally {
     global.fetch = originalFetch;
     delete process.env.VERCEL;

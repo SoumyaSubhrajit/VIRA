@@ -79,6 +79,18 @@ async function compressImageForUpload(file: File): Promise<File> {
   }
 }
 
+async function parseJsonResponse<T>(res: Response): Promise<T> {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    if (res.status === 413) {
+      throw new Error('Upload exceeded the 4.5 MB request size limit. Upload fewer files per batch or smaller PDFs.');
+    }
+    throw new Error(raw.trim().slice(0, 160) || `Server returned HTTP ${res.status}`);
+  }
+}
+
 const HOLDER_FILTERS: Array<'All' | FamilyHolder> = ['All', 'Mom', 'Dad', 'Joint'];
 
 const QUICK_AI_PROMPTS = [
@@ -102,6 +114,7 @@ export default function FamilyVaultPage() {
   const [uploadNote, setUploadNote] = useState('');
   const [separateMode, setSeparateMode] = useState<'auto_split' | 'single'>('auto_split');
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
   const [pendingDrafts, setPendingDrafts] = useState<ExtractedBondDraft[]>([]);
   const [savingBatch, setSavingBatch] = useState(false);
 
@@ -152,31 +165,79 @@ export default function FamilyVaultPage() {
     const selected = e.target.files;
     if (!selected || selected.length === 0) return;
     setUploading(true);
+    setUploadProgress('');
     setErrorMsg('');
     setNoticeMsg('');
     try {
       const compressed = await Promise.all(Array.from(selected).map((f) => compressImageForUpload(f)));
-      const form = new FormData();
-      for (const file of compressed) {
-        form.append('files', file);
+      if (compressed.length > 10) {
+        throw new Error('Upload up to 10 files per batch.');
       }
-      form.append('hintHolder', uploadHolderHint);
-      form.append('separateMode', compressed.length > 1 ? separateMode : 'single');
-      if (uploadNote.trim()) form.append('userNote', uploadNote.trim());
 
-      const res = await fetch('/api/family/ingest', { method: 'POST', body: form });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        draft?: ExtractedBondDraft;
-        drafts?: ExtractedBondDraft[];
-        error?: string;
+      const sendIngestRequest = async (filesToSend: File[], mode: 'auto_split' | 'single') => {
+        const form = new FormData();
+        for (const file of filesToSend) {
+          form.append('files', file);
+        }
+        form.append('hintHolder', uploadHolderHint);
+        form.append('separateMode', mode);
+        if (uploadNote.trim()) form.append('userNote', uploadNote.trim());
+
+        const res = await fetch('/api/family/ingest', { method: 'POST', body: form });
+        const json = await parseJsonResponse<{
+          ok?: boolean;
+          draft?: ExtractedBondDraft;
+          drafts?: ExtractedBondDraft[];
+          error?: string;
+        }>(res);
+        if (!res.ok || !json.ok || (!json.draft && !json.drafts?.length)) {
+          throw new Error(json.error || `Could not extract document (HTTP ${res.status}).`);
+        }
+        return json.drafts && json.drafts.length > 0 ? json.drafts : [json.draft!];
       };
-      if (!res.ok || !json.ok || (!json.draft && !json.drafts?.length)) {
-        throw new Error(json.error || 'Could not extract document.');
+
+      // In auto_split mode, upload each file in its own request so multi-PDF batches
+      // never exceed Vercel's 4.5 MB request body cap or serverless execution timeout.
+      if (compressed.length > 1 && separateMode === 'auto_split') {
+        const list: ExtractedBondDraft[] = [];
+        const failures: string[] = [];
+        for (let i = 0; i < compressed.length; i += 1) {
+          const file = compressed[i];
+          setUploadProgress(`Reading ${i + 1}/${compressed.length}: ${file.name}`);
+          try {
+            const draftsForFile = await sendIngestRequest([file], 'single');
+            list.push(...draftsForFile);
+          } catch (fileErr) {
+            failures.push(`${file.name}: ${fileErr instanceof Error ? fileErr.message : 'failed'}`);
+          }
+        }
+        if (list.length > 1) {
+          setPendingDrafts((prev) => [...prev, ...list]);
+          setNoticeMsg(`AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`);
+        } else if (list.length === 1) {
+          if (failures.length > 0) {
+            setPendingDrafts((prev) => [...prev, ...list]);
+          } else {
+            setDraft(list[0]);
+            setSelectedPolicy(null);
+            setModalMode('draft');
+          }
+        }
+        if (failures.length > 0) {
+          setErrorMsg(failures.join(' | '));
+        }
+        if (list.length > 0) setUploadNote('');
+        return;
       }
-      const list = json.drafts && json.drafts.length > 0 ? json.drafts : [json.draft!];
+
+      const totalBytes = compressed.reduce((sum, f) => sum + f.size, 0);
+      if (totalBytes > 4.2 * 1024 * 1024 && compressed.length > 1) {
+        throw new Error('Combined files exceed 4.2 MB in "Combine 1 Doc" mode. Switch to "Separate Each Doc" or upload smaller PDFs.');
+      }
+      setUploadProgress(`Reading ${compressed[0]?.name ?? 'document'}...`);
+      const list = await sendIngestRequest(compressed, 'single');
       if (list.length > 1) {
-        setPendingDrafts(list);
+        setPendingDrafts((prev) => [...prev, ...list]);
         setNoticeMsg(`AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`);
       } else {
         setDraft(list[0]);
@@ -188,6 +249,7 @@ export default function FamilyVaultPage() {
       setErrorMsg(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setUploading(false);
+      setUploadProgress('');
       e.target.value = '';
     }
   };
@@ -571,7 +633,7 @@ export default function FamilyVaultPage() {
 
             <label className="btn active" style={{ cursor: uploading ? 'wait' : 'pointer' }}>
               <Upload size={14} />
-              <span>{uploading ? 'Reading...' : 'Upload Photos / PDFs'}</span>
+              <span>{uploading ? (uploadProgress || 'Reading...') : 'Upload Photos / PDFs'}</span>
               <input
                 type="file"
                 multiple
@@ -651,8 +713,13 @@ export default function FamilyVaultPage() {
                       type="button"
                       className="btn active"
                       onClick={async () => {
-                        await handleSavePendingDraft(item);
-                        await loadSnapshot(month || snapshot?.month);
+                        setErrorMsg('');
+                        try {
+                          await handleSavePendingDraft(item);
+                          await loadSnapshot(month || snapshot?.month);
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : 'Could not save document.');
+                        }
                       }}
                     >
                       Save

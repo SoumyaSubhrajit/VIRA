@@ -13,7 +13,15 @@ const MAX_FILES_PER_BATCH = 10;
 
 export async function POST(request: NextRequest) {
   try {
-    const form = await request.formData();
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return NextResponse.json(
+        { error: 'Could not read uploaded files. Check file size or try uploading one PDF at a time.' },
+        { status: 400 },
+      );
+    }
     const rawFiles = form.getAll('files').filter((f): f is File => f instanceof File && f.size > 0);
     if (rawFiles.length === 0) {
       return NextResponse.json({ error: 'Select at least one PDF, JPG, PNG, or WebP file.' }, { status: 400 });
@@ -61,7 +69,12 @@ export async function POST(request: NextRequest) {
         extractedText,
       });
       uploadedDocs.push(stored);
-      parsedFiles.push({ name: file.name, mimeType: safeMime, bytes });
+      parsedFiles.push({
+        name: file.name,
+        mimeType: safeMime,
+        bytes,
+        preExtractedText: extractedText,
+      });
     }
 
     if (attachToPolicyId) {
@@ -83,9 +96,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: true, draft: drafts[0], drafts });
   } catch (error) {
     console.error('[api/family/ingest POST]', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Document ingestion failed.' },
-      { status: 500 },
-    );
+    const message = error instanceof Error ? error.message : 'Document ingestion failed.';
+    const status = /3\.5 MB|exceeds/i.test(message) ? 413 : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

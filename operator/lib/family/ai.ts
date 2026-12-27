@@ -36,16 +36,93 @@ export interface InputUploadFile {
   name: string;
   mimeType: string;
   bytes: Buffer;
+  preExtractedText?: string;
+}
+
+const MAX_OPENAI_PDF_BYTES = 3.5 * 1024 * 1024;
+
+export function cleanExtractedPdfText(raw: string): string {
+  return String(raw ?? '')
+    .replace(/^\s*--\s*\d+\s+of\s+\d+\s*--\s*$/gm, '')
+    .trim();
 }
 
 export async function extractPdfText(bytes: Buffer): Promise<string> {
   const parser = new PDFParse({ data: bytes });
   try {
     const result = await parser.getText();
-    return String(result.text ?? '').trim();
+    return cleanExtractedPdfText(result.text ?? '');
   } finally {
-    await parser.destroy();
+    await parser.destroy().catch(() => undefined);
   }
+}
+
+function inferFallbackCategory(filename: string, text: string): FamilyInstrumentCategory {
+  const haystack = `${filename} ${text}`.toLowerCase().replace(/[_-]+/g, ' ');
+  if (/aadhaar|aadhar|uidai|\bpan\b|income tax|passport|voter|epic|ration|senior citizen|kyc/.test(haystack)) {
+    return 'identity_kyc';
+  }
+  if (/passbook|bank|ifsc|micr|savings|account statement|cheque|sbi|hdfc|icici|axis|canara|pnb|boi/.test(haystack)) {
+    return 'bank_account';
+  }
+  if (/health|mediclaim|cghs|star health|niva bupa|hospital|80d/.test(haystack)) {
+    return 'health_insurance';
+  }
+  if (/\blic\b|jeevan|endowment|term plan|life insurance|ulip|policy/.test(haystack)) {
+    return 'life_insurance';
+  }
+  if (/bond|rbi|sgb|sovereign gold/.test(haystack)) {
+    return 'govt_bond';
+  }
+  if (/post office|scss|ppf|nsc|kvp|mis|postal/.test(haystack)) {
+    return 'post_office';
+  }
+  if (/pension|ppo|gpf|gratuity/.test(haystack)) {
+    return 'pension_govt';
+  }
+  if (/fixed deposit|\bfd\b|\brd\b|recurring deposit/.test(haystack)) {
+    return 'fd_rd';
+  }
+  return 'other';
+}
+
+function buildFallbackDraft(input: {
+  files: InputUploadFile[];
+  uploadedDocuments: FamilyDocument[];
+  hintHolder?: FamilyHolder;
+  combinedText: string;
+  reason: string;
+}): ExtractedBondDraft {
+  const firstFile = input.files[0]?.name ?? 'Uploaded Family Document';
+  const cleanTitle = firstFile.replace(/\.[^.]+$/, '') || 'Uploaded Family Document';
+  const category = inferFallbackCategory(firstFile, input.combinedText);
+  return {
+    holder: input.hintHolder ?? 'Mom',
+    category,
+    title: cleanTitle,
+    issuer: '',
+    policyNumber: '',
+    nominee: '',
+    principalAmount: 0,
+    currentValue: 0,
+    sumAssured: 0,
+    maturityAmount: 0,
+    premiumAmount: 0,
+    premiumFrequency: category === 'identity_kyc' || category === 'bank_account' ? 'none' : 'yearly',
+    interestRate: null,
+    startDate: '',
+    nextDueDate: '',
+    maturityDate: '',
+    status: 'active',
+    plainSummary: input.combinedText
+      ? `Document stored in cloud DB. Review extracted details below (${input.reason}).`
+      : `Document stored in cloud DB, but automatic AI reading could not complete (${input.reason}). You can review and save details manually.`,
+    earlyExitRules: '',
+    claimChecklist: '',
+    rawExtractedText: input.combinedText,
+    confidenceNote: input.reason,
+    uploadedDocuments: input.uploadedDocuments,
+  };
 }
 
 export async function analyzeUploadedBondDocuments(input: {
@@ -56,14 +133,24 @@ export async function analyzeUploadedBondDocuments(input: {
 }): Promise<ExtractedBondDraft> {
   const textParts: string[] = [];
   const imageParts: Array<{ name: string; dataUrl: string }> = [];
+  const pdfFileParts: Array<{ name: string; dataUrl: string }> = [];
 
   for (const f of input.files) {
     if (f.mimeType === 'application/pdf') {
-      const pdfText = await extractPdfText(f.bytes).catch(() => '');
+      const pdfText =
+        typeof f.preExtractedText === 'string'
+          ? cleanExtractedPdfText(f.preExtractedText)
+          : await extractPdfText(f.bytes).catch(() => '');
       if (pdfText) {
         textParts.push(`--- PDF: ${f.name} ---\n${pdfText.slice(0, 14_000)}`);
       } else {
         textParts.push(`--- PDF: ${f.name} (scanned/no selectable text) ---`);
+      }
+      if (pdfText.length < 40 && f.bytes.byteLength > 0 && f.bytes.byteLength <= MAX_OPENAI_PDF_BYTES) {
+        pdfFileParts.push({
+          name: f.name,
+          dataUrl: `data:application/pdf;base64,${f.bytes.toString('base64')}`,
+        });
       }
     } else if (f.mimeType.startsWith('image/')) {
       const base64 = f.bytes.toString('base64');
@@ -78,31 +165,28 @@ export async function analyzeUploadedBondDocuments(input: {
   const apiKey = process.env.OPENAI_API_KEY;
 
   if (!apiKey) {
-    return {
-      holder: input.hintHolder ?? 'Mom',
-      category: 'other',
-      title: input.files[0]?.name.replace(/\.[^.]+$/, '') || 'Uploaded Family Document',
-      issuer: '',
-      policyNumber: '',
-      nominee: '',
-      principalAmount: 0,
-      currentValue: 0,
-      sumAssured: 0,
-      maturityAmount: 0,
-      premiumAmount: 0,
-      premiumFrequency: 'yearly',
-      interestRate: null,
-      startDate: '',
-      nextDueDate: '',
-      maturityDate: '',
-      status: 'active',
-      plainSummary: 'Document uploaded and saved. Add your OPENAI_API_KEY to enable automatic AI reading, or fill in the details below.',
-      earlyExitRules: '',
-      claimChecklist: '',
-      rawExtractedText: combinedText,
-      confidenceNote: 'AI extraction skipped because OPENAI_API_KEY is not configured.',
+    return buildFallbackDraft({
+      files: input.files,
       uploadedDocuments: input.uploadedDocuments,
-    };
+      hintHolder: input.hintHolder,
+      combinedText,
+      reason: 'OPENAI_API_KEY is not configured.',
+    });
+  }
+
+  const hasReadableContent =
+    textParts.some((p) => !p.endsWith('(scanned/no selectable text) ---')) ||
+    imageParts.length > 0 ||
+    pdfFileParts.length > 0;
+
+  if (!hasReadableContent) {
+    return buildFallbackDraft({
+      files: input.files,
+      uploadedDocuments: input.uploadedDocuments,
+      hintHolder: input.hintHolder,
+      combinedText,
+      reason: 'PDF had no selectable text and exceeded 3.5 MB for inline vision parsing.',
+    });
   }
 
   const systemPrompt = `You are an expert Indian personal finance, KYC, banking, and government-employee wealth translator helping a son/daughter organize and understand their parents' (Mom & Dad) identity documents (Aadhaar, PAN, Voter ID), bank passbooks/accounts, bonds, insurance policies, FDs, post-office schemes, and pension documents.
@@ -166,42 +250,65 @@ Categorization Rules:
     });
   }
 
-  const model = resolveOpenAIModel('smart');
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    signal: AbortSignal.timeout(45_000),
-    body: JSON.stringify({
-      model,
-      temperature: 0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userContent },
-      ],
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`OpenAI extraction failed (${response.status}): ${errText.slice(0, 200)}`);
+  for (const pdf of pdfFileParts.slice(0, 3)) {
+    userContent.push({
+      type: 'file',
+      file: {
+        filename: pdf.name,
+        file_data: pdf.dataUrl,
+      },
+    });
   }
 
-  const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const raw = payload.choices?.[0]?.message?.content?.trim();
-  if (!raw) throw new Error('Empty AI extraction response.');
+  const model = resolveOpenAIModel('smart');
+  let parsed: Record<string, unknown>;
+  try {
+    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(45_000),
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContent },
+        ],
+      }),
+    });
 
-  const cleaned = raw
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(`OpenAI extraction failed (${response.status}): ${errText.slice(0, 160)}`);
+    }
+
+    const payload = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const raw = payload.choices?.[0]?.message?.content?.trim();
+    if (!raw) throw new Error('Empty AI extraction response.');
+
+    const cleaned = raw
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    parsed = JSON.parse(cleaned) as Record<string, unknown>;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'OpenAI extraction failed';
+    console.warn('[family/ai] Falling back to heuristic draft:', reason);
+    return buildFallbackDraft({
+      files: input.files,
+      uploadedDocuments: input.uploadedDocuments,
+      hintHolder: input.hintHolder,
+      combinedText,
+      reason,
+    });
+  }
 
   const holderRaw = String(parsed.holder ?? input.hintHolder ?? 'Mom') as FamilyHolder;
   const catRaw = String(parsed.category ?? 'other') as FamilyInstrumentCategory;
