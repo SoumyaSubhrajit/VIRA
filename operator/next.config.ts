@@ -4,6 +4,10 @@ const nextConfig: NextConfig = {
   // pdf-parse loads pdfjs-dist and @napi-rs/canvas at runtime; keeping them external
   // prevents production bundler chunks from breaking worker or native asset paths.
   serverExternalPackages: ['pdf-parse', 'pdfjs-dist', '@napi-rs/canvas'],
+  experimental: {
+    // Allow large scanned PDFs/photos (>10 MB) through Next.js 16 proxy middleware.
+    proxyClientMaxBodySize: '50mb',
+  },
   async headers() {
     return [
       {

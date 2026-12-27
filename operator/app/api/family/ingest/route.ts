@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per file
+const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB per file (local); 3.5 MB Turso cloud blob limit applies without Blob token
 const MAX_FILES_PER_BATCH = 10;
 
 export async function POST(request: NextRequest) {
@@ -16,9 +16,11 @@ export async function POST(request: NextRequest) {
     let form: FormData;
     try {
       form = await request.formData();
-    } catch {
+    } catch (formErr) {
+      const detail = formErr instanceof Error ? formErr.message : String(formErr);
+      console.error('[api/family/ingest formData]', detail);
       return NextResponse.json(
-        { error: 'Could not read uploaded files. Check file size or try uploading one PDF at a time.' },
+        { error: `Could not read uploaded files (${detail}). Check file size (max 50 MB) or try one PDF at a time.` },
         { status: 400 },
       );
     }
@@ -47,7 +49,7 @@ export async function POST(request: NextRequest) {
     for (const file of rawFiles) {
       if (file.size > MAX_FILE_BYTES) {
         return NextResponse.json(
-          { error: `${file.name} exceeds the 15 MB limit.` },
+          { error: `${file.name} exceeds the 50 MB limit.` },
           { status: 400 },
         );
       }
