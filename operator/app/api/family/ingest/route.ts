@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { analyzeUploadedBondDocuments, extractPdfText, type InputUploadFile } from '@/lib/family/ai';
+import { analyzeBatchDocuments, extractPdfText, type InputUploadFile } from '@/lib/family/ai';
 import { attachDocumentsToPolicy } from '@/lib/family/db';
 import { isSupportedFamilyDocMime, storeFamilyFile } from '@/lib/family/storage';
 import type { FamilyDocument, FamilyHolder } from '@/lib/family/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per file
+const MAX_FILES_PER_BATCH = 10;
 
 export async function POST(request: NextRequest) {
   try {
@@ -16,8 +18,8 @@ export async function POST(request: NextRequest) {
     if (rawFiles.length === 0) {
       return NextResponse.json({ error: 'Select at least one PDF, JPG, PNG, or WebP file.' }, { status: 400 });
     }
-    if (rawFiles.length > 6) {
-      return NextResponse.json({ error: 'Upload up to 6 files per batch.' }, { status: 400 });
+    if (rawFiles.length > MAX_FILES_PER_BATCH) {
+      return NextResponse.json({ error: `Upload up to ${MAX_FILES_PER_BATCH} files per batch.` }, { status: 400 });
     }
 
     const hintHolderRaw = String(form.get('hintHolder') ?? '').trim();
@@ -27,6 +29,9 @@ export async function POST(request: NextRequest) {
         : undefined;
     const userNote = String(form.get('userNote') ?? '').trim();
     const attachToPolicyId = String(form.get('attachToPolicyId') ?? '').trim();
+    const separateRaw = String(form.get('separateMode') ?? '').trim();
+    const separateMode: 'auto_split' | 'single' =
+      separateRaw === 'single' ? 'single' : 'auto_split';
 
     const parsedFiles: InputUploadFile[] = [];
     const uploadedDocs: FamilyDocument[] = [];
@@ -67,14 +72,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true, attachedDocuments: uploadedDocs });
     }
 
-    const draft = await analyzeUploadedBondDocuments({
+    const drafts = await analyzeBatchDocuments({
       files: parsedFiles,
       uploadedDocuments: uploadedDocs,
       hintHolder,
       userNote: userNote || undefined,
+      separateMode,
     });
 
-    return NextResponse.json({ ok: true, draft });
+    return NextResponse.json({ ok: true, draft: drafts[0], drafts });
   } catch (error) {
     console.error('[api/family/ingest POST]', error);
     return NextResponse.json(

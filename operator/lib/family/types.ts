@@ -1,6 +1,8 @@
 export type FamilyHolder = 'Mom' | 'Dad' | 'Joint';
 
 export type FamilyInstrumentCategory =
+  | 'identity_kyc'
+  | 'bank_account'
   | 'health_insurance'
   | 'life_insurance'
   | 'govt_bond'
@@ -27,7 +29,7 @@ export interface FamilyDocument {
   originalName: string;
   mimeType: string;
   sizeBytes: number;
-  storageKind: 'local' | 'blob';
+  storageKind: 'local' | 'blob' | 'turso_db';
   storagePath: string;
   extractedText: string;
   uploadedAt: string;
@@ -167,6 +169,8 @@ export interface ExtractedBondDraft {
 }
 
 export const FAMILY_CATEGORY_LABELS: Record<FamilyInstrumentCategory, string> = {
+  identity_kyc: 'Aadhaar / PAN / KYC',
+  bank_account: 'Bank Account / Passbook',
   health_insurance: 'Health Insurance',
   life_insurance: 'Life / LIC',
   govt_bond: 'Govt / RBI / SGB Bond',

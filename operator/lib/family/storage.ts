@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { get, put } from '@vercel/blob';
-import { familyDocsDirectory, saveFamilyDocumentRecord } from './db';
+import {
+  familyDocsDirectory,
+  getFamilyDocumentBlob,
+  saveFamilyDocumentBlob,
+  saveFamilyDocumentRecord,
+} from './db';
 import type { FamilyDocument } from './types';
 
 const ALLOWED_EXTENSIONS: Record<string, string> = {
@@ -11,6 +16,8 @@ const ALLOWED_EXTENSIONS: Record<string, string> = {
   'image/png': '.png',
   'image/webp': '.webp',
 };
+
+const MAX_TURSO_BLOB_BYTES = 3.5 * 1024 * 1024;
 
 export function isSupportedFamilyDocMime(mime: string, filename: string): string | null {
   const lower = filename.toLowerCase();
@@ -33,9 +40,10 @@ export async function storeFamilyFile(input: {
     throw new Error('Upload a PDF, JPG, PNG, or WebP document.');
   }
   const ext = ALLOWED_EXTENSIONS[safeMime];
-  const filename = `${Date.now()}-${crypto.randomUUID()}${ext}`;
+  const docId = crypto.randomUUID();
+  const filename = `${Date.now()}-${docId}${ext}`;
 
-  let storageKind: 'local' | 'blob' = 'local';
+  let storageKind: 'local' | 'blob' | 'turso_db' = 'local';
   let storagePath = '';
 
   if (process.env.BLOB_READ_WRITE_TOKEN) {
@@ -47,16 +55,21 @@ export async function storeFamilyFile(input: {
     });
     storageKind = 'blob';
     storagePath = blob.pathname;
+  } else if ((process.env.TURSO_DATABASE_URL || process.env.VERCEL) && input.bytes.byteLength <= MAX_TURSO_BLOB_BYTES) {
+    await saveFamilyDocumentBlob(docId, input.bytes);
+    storageKind = 'turso_db';
+    storagePath = `turso://${docId}`;
   } else if (!process.env.VERCEL) {
     const fullPath = path.join(familyDocsDirectory(), filename);
     await fs.writeFile(fullPath, input.bytes);
     storageKind = 'local';
     storagePath = fullPath;
   } else {
-    throw new Error('BLOB_READ_WRITE_TOKEN is not configured for production file storage.');
+    throw new Error('File exceeds 3.5 MB cloud DB limit without BLOB_READ_WRITE_TOKEN. Compress photo/PDF or configure Vercel Blob.');
   }
 
   return saveFamilyDocumentRecord({
+    id: docId,
     policyId: input.policyId ?? null,
     originalName: input.file.name,
     mimeType: safeMime,
@@ -82,6 +95,17 @@ export async function readFamilyFileStream(doc: FamilyDocument): Promise<{
     return {
       stream: result.stream,
       contentType: result.blob.contentType || doc.mimeType,
+    };
+  }
+
+  if (doc.storageKind === 'turso_db') {
+    const bytes = await getFamilyDocumentBlob(doc.id);
+    if (!bytes) {
+      throw new Error('Cloud document payload not found in Turso DB.');
+    }
+    return {
+      bytes,
+      contentType: doc.mimeType,
     };
   }
 

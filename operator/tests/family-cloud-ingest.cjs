@@ -1,0 +1,180 @@
+// Isolated SQLite + mocked OpenAI Vision test for Family Cloud Storage & Mixed Document Auto-Separation.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const ts = require('typescript');
+
+const root = path.resolve(__dirname, '..');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vira-family-cloud-test-'));
+process.env.SCHEDULER_DB_PATH = path.join(tmpDir, 'test.sqlite');
+delete process.env.TURSO_DATABASE_URL;
+delete process.env.BLOB_READ_WRITE_TOKEN;
+process.env.VERCEL = '1'; // Force cloud turso_db path
+process.env.OPENAI_API_KEY = 'sk-mock-family-key';
+
+const resolve = Module._resolveFilename;
+Module._resolveFilename = function (name, ...args) {
+  return resolve.call(this, name.startsWith('@/') ? path.join(root, name.slice(2)) : name, ...args);
+};
+require.extensions['.ts'] = (mod, file) =>
+  mod._compile(
+    ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    }).outputText,
+    file,
+  );
+
+const familyDb = require('../lib/family/db.ts');
+const storage = require('../lib/family/storage.ts');
+const ai = require('../lib/family/ai.ts');
+const types = require('../lib/family/types.ts');
+
+async function main() {
+  const originalFetch = global.fetch;
+  let aiCallCount = 0;
+
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('api.openai.com/v1/chat/completions')) {
+      aiCallCount += 1;
+      const bodyStr = String(init?.body || '');
+      const isAadhaar = aiCallCount === 1;
+      const isPan = aiCallCount === 2;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(
+                  isAadhaar
+                    ? {
+                        holder: 'Mom',
+                        category: 'identity_kyc',
+                        title: 'Mom Aadhaar Card',
+                        issuer: 'UIDAI',
+                        policyNumber: 'XXXX-XXXX-4321',
+                        nominee: '',
+                        principalAmount: 0,
+                        currentValue: 0,
+                        sumAssured: 0,
+                        maturityAmount: 0,
+                        premiumAmount: 0,
+                        premiumFrequency: 'none',
+                        plainSummary: 'Aadhaar identity card for Mom ending in 4321.',
+                        rawExtractedText: 'UIDAI Aadhaar 4321',
+                        confidenceNote: 'Clear image',
+                      }
+                    : isPan
+                      ? {
+                          holder: 'Mom',
+                          category: 'identity_kyc',
+                          title: 'Mom PAN Card',
+                          issuer: 'Income Tax Department',
+                          policyNumber: 'ABCDE1234F',
+                          nominee: '',
+                          principalAmount: 0,
+                          currentValue: 0,
+                          sumAssured: 0,
+                          maturityAmount: 0,
+                          premiumAmount: 0,
+                          premiumFrequency: 'none',
+                          plainSummary: 'PAN card ABCDE1234F for Mom.',
+                          rawExtractedText: 'PAN ABCDE1234F',
+                          confidenceNote: 'Clear image',
+                        }
+                      : {
+                          holder: 'Mom',
+                          category: 'bank_account',
+                          title: 'SBI Pension Savings Account',
+                          issuer: 'State Bank of India',
+                          policyNumber: 'Acct 3011223344 / IFSC SBIN0001234',
+                          nominee: 'Soumya Bag (Son)',
+                          principalAmount: 0,
+                          currentValue: 185000,
+                          sumAssured: 0,
+                          maturityAmount: 0,
+                          premiumAmount: 0,
+                          premiumFrequency: 'none',
+                          plainSummary: 'SBI Pension savings passbook for Mom with IFSC SBIN0001234.',
+                          rawExtractedText: 'SBI IFSC SBIN0001234 ' + bodyStr.length,
+                          confidenceNote: 'Clear image',
+                        },
+                ),
+              },
+            },
+          ],
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch URL: ${u}`);
+  };
+
+  try {
+    assert.ok(types.FAMILY_CATEGORY_LABELS.identity_kyc);
+    assert.ok(types.FAMILY_CATEGORY_LABELS.bank_account);
+
+    // 1. Store 3 distinct files in Turso cloud DB (no Vercel Blob token configured)
+    const sampleBytes = Buffer.from('fake-jpeg-bytes-for-test');
+    const docs = [];
+    const files = [
+      { name: 'mom_aadhaar.jpg', mimeType: 'image/jpeg', bytes: sampleBytes },
+      { name: 'mom_pan.jpg', mimeType: 'image/jpeg', bytes: sampleBytes },
+      { name: 'mom_sbi_passbook.jpg', mimeType: 'image/jpeg', bytes: sampleBytes },
+    ];
+    for (const f of files) {
+      const stored = await storage.storeFamilyFile({
+        file: new File([f.bytes], f.name, { type: f.mimeType }),
+        bytes: f.bytes,
+      });
+      assert.equal(stored.storageKind, 'turso_db');
+      docs.push(stored);
+    }
+
+    // 2. Verify cloud DB stream retrieval works
+    const loaded = await storage.readFamilyFileStream(docs[0]);
+    assert.equal(loaded.bytes.toString(), sampleBytes.toString());
+
+    // 3. Separate mixed batch into 3 distinct categorized drafts
+    const drafts = await ai.analyzeBatchDocuments({
+      files,
+      uploadedDocuments: docs,
+      hintHolder: 'Mom',
+      separateMode: 'auto_split',
+    });
+    assert.equal(drafts.length, 3);
+    assert.equal(drafts[0].category, 'identity_kyc');
+    assert.equal(drafts[1].category, 'identity_kyc');
+    assert.equal(drafts[2].category, 'bank_account');
+    assert.equal(drafts[2].currentValue, 185000);
+
+    // 4. Save policy with attached cloud doc and verify cleanup deletes blob row too
+    const created = await familyDb.createFamilyPolicy({
+      holder: drafts[2].holder,
+      category: drafts[2].category,
+      title: drafts[2].title,
+      issuer: drafts[2].issuer,
+      policyNumber: drafts[2].policyNumber,
+      currentValue: drafts[2].currentValue,
+      attachDocumentIds: [docs[2].id],
+    });
+    assert.equal(created.documents.length, 1);
+    assert.ok(await familyDb.getFamilyDocumentBlob(docs[2].id));
+
+    await familyDb.deleteFamilyPolicy(created.id);
+    assert.equal(await familyDb.getFamilyDocumentBlob(docs[2].id), null, 'Deleting policy must delete cloud blob');
+
+    console.log('PASS: Turso cloud document storage, Aadhaar/PAN/Bank categories, mixed batch separation, and blob cleanup verified.');
+  } finally {
+    global.fetch = originalFetch;
+    delete process.env.VERCEL;
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

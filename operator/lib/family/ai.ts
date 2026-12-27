@@ -12,6 +12,8 @@ import type {
 
 const VALID_HOLDERS = new Set<FamilyHolder>(['Mom', 'Dad', 'Joint']);
 const VALID_CATEGORIES = new Set<FamilyInstrumentCategory>([
+  'identity_kyc',
+  'bank_account',
   'health_insurance',
   'life_insurance',
   'govt_bond',
@@ -103,40 +105,46 @@ export async function analyzeUploadedBondDocuments(input: {
     };
   }
 
-  const systemPrompt = `You are an expert Indian personal finance & government-employee wealth translator helping a son/daughter understand their parents' (Mom & Dad, Indian government employees / pensioners) bonds, insurance policies, FDs, post-office schemes, and pension documents.
+  const systemPrompt = `You are an expert Indian personal finance, KYC, banking, and government-employee wealth translator helping a son/daughter organize and understand their parents' (Mom & Dad) identity documents (Aadhaar, PAN, Voter ID), bank passbooks/accounts, bonds, insurance policies, FDs, post-office schemes, and pension documents.
 
 Read ALL provided document text and/or document photos carefully.
 Return ONLY valid JSON matching this exact schema:
 {
   "holder": "Mom" | "Dad" | "Joint",
-  "category": "health_insurance" | "life_insurance" | "govt_bond" | "post_office" | "fd_rd" | "pension_govt" | "other",
-  "title": "Short clear instrument name (e.g. 'LIC Jeevan Anand Policy' or 'Star Health Optima')",
-  "issuer": "Institution name (e.g. 'LIC of India', 'SBI', 'India Post', 'RBI', 'CGHS')",
-  "policyNumber": "Policy / Certificate / Bond / PPO number or empty string",
+  "category": "identity_kyc" | "bank_account" | "health_insurance" | "life_insurance" | "govt_bond" | "post_office" | "fd_rd" | "pension_govt" | "other",
+  "title": "Short clear document or instrument name (e.g. 'Mom Aadhaar Card', 'Mom PAN Card', 'SBI Pension Savings Account', 'LIC Jeevan Anand Policy', 'Star Health Optima')",
+  "issuer": "Institution/Authority name (e.g. 'UIDAI', 'Income Tax Dept', 'SBI', 'LIC of India', 'India Post', 'RBI', 'CGHS')",
+  "policyNumber": "Aadhaar/PAN/Account/IFSC/Policy/Certificate/Bond/PPO number or empty string",
   "nominee": "Nominee name and relation if visible, else empty string",
-  "principalAmount": number (0 if unknown),
-  "currentValue": number (0 if unknown),
-  "sumAssured": number (coverage or basic sum assured in INR, 0 if unknown),
-  "maturityAmount": number (projected/fixed maturity payout in INR, 0 if unknown),
-  "premiumAmount": number (recurring installment/premium in INR, 0 if one-time or unknown),
+  "principalAmount": number (0 if N/A or unknown),
+  "currentValue": number (account balance / current value in INR, 0 if N/A or unknown),
+  "sumAssured": number (coverage or basic sum assured in INR, 0 if N/A or unknown),
+  "maturityAmount": number (projected/fixed maturity payout in INR, 0 if N/A or unknown),
+  "premiumAmount": number (recurring installment/premium in INR, 0 if one-time/N/A or unknown),
   "premiumFrequency": "monthly" | "quarterly" | "half_yearly" | "yearly" | "one_time" | "none",
   "interestRate": number | null,
   "startDate": "YYYY-MM-DD" or "",
   "nextDueDate": "YYYY-MM-DD" or "",
   "maturityDate": "YYYY-MM-DD" or "",
   "status": "active" | "matured" | "paid_up" | "closed",
-  "plainSummary": "2-4 jargon-free sentences explaining to a complete beginner what this bond/policy actually does, who is covered, and what money comes out.",
-  "earlyExitRules": "1-3 sentences explaining surrender/early-withdrawal/missed-premium rules or lock-in if visible or standard for this Indian scheme.",
-  "claimChecklist": "Practical checklist of documents/steps needed at maturity or claim time (including nominee & tax notes like 80C/10(10D)/80D if relevant).",
-  "rawExtractedText": "Clean transcribed key text, dates, clauses, and numbers read from the photo/PDF so future ChatGPT Q&A can reference exact facts.",
-  "confidenceNote": "Short note telling the user which fields were clearly read vs which blurry/old numbers they should double-check."
+  "plainSummary": "2-4 jargon-free sentences explaining what this document/policy is, who it belongs to, key IDs/IFSC/branch/address, and what money or coverage applies.",
+  "earlyExitRules": "1-3 sentences explaining KYC update/linking notes (for ID/Bank) or surrender/early-withdrawal/missed-premium rules (for bonds/insurance).",
+  "claimChecklist": "Practical checklist of documents/steps needed at claim, banking, or maturity time (e.g. Aadhaar+PAN link status, nominee confirmation, tax notes 80C/10(10D)/80D).",
+  "rawExtractedText": "Clean transcribed key text, IDs, IFSC, MICR, CIF, DOB, address, dates, clauses, and numbers read from the photo/PDF so future Q&A can reference exact facts.",
+  "confidenceNote": "Short note telling the user which fields were clearly read vs which blurry/cropped numbers they should double-check."
 }
 
-Rules:
+Categorization Rules:
+- Aadhaar Card, PAN Card, Voter ID, Passport, Ration Card, Senior Citizen Card -> category = "identity_kyc", premiumFrequency = "none".
+- Bank Passbook, Account Statement, Cancelled Cheque, Debit/ATM letter -> category = "bank_account", include Account No + IFSC + Branch in policyNumber & rawExtractedText.
+- Health/Mediclaim/CGHS/Star/Niva Bupa/New India Health -> "health_insurance".
+- LIC / Term Life / Endowment / ULIP -> "life_insurance".
+- RBI Floating Rate / SGB / Govt Bonds -> "govt_bond".
+- Post Office MIS / SCSS / NSC / KVP / PPF -> "post_office".
 - Convert Indian date formats (DD/MM/YYYY, DD-MMM-YYYY) to YYYY-MM-DD.
 - Convert Lakhs/Crores into plain INR numbers (e.g. 5 Lakhs -> 500000).
 - If holder is unclear from the name (Mrs./Smt./Devi -> Mom, Mr./Shri -> Dad), default to the user's hint (${input.hintHolder ?? 'Mom'}).
-- Never invent policy numbers or dates not supported by the document; leave empty string or 0 and mention in confidenceNote.`;
+- Never invent ID numbers, policy numbers, or dates not visible in the document; leave empty string or 0 and mention in confidenceNote.`;
 
   const userContent: Array<Record<string, unknown>> = [
     {
@@ -237,6 +245,50 @@ Rules:
     confidenceNote: String(parsed.confidenceNote ?? 'Please review extracted amounts and dates before saving.').trim(),
     uploadedDocuments: input.uploadedDocuments,
   };
+}
+
+/**
+ * Analyzes uploaded files either as a single combined instrument (front+back)
+ * or separated per file (for mixed Aadhaar + PAN + Bank + Insurance mobile uploads).
+ */
+export async function analyzeBatchDocuments(input: {
+  files: InputUploadFile[];
+  uploadedDocuments: FamilyDocument[];
+  hintHolder?: FamilyHolder;
+  userNote?: string;
+  separateMode?: 'auto_split' | 'single';
+}): Promise<ExtractedBondDraft[]> {
+  if (input.separateMode === 'auto_split' && input.files.length > 1) {
+    const concurrency = 3;
+    const drafts = new Array<ExtractedBondDraft>(input.files.length);
+    let nextIdx = 0;
+
+    async function worker() {
+      while (nextIdx < input.files.length) {
+        const idx = nextIdx++;
+        const doc = input.uploadedDocuments[idx];
+        drafts[idx] = await analyzeUploadedBondDocuments({
+          files: [input.files[idx]],
+          uploadedDocuments: doc ? [doc] : [],
+          hintHolder: input.hintHolder,
+          userNote: input.userNote,
+        });
+      }
+    }
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, input.files.length) }, () => worker()),
+    );
+    return drafts;
+  }
+
+  const single = await analyzeUploadedBondDocuments({
+    files: input.files,
+    uploadedDocuments: input.uploadedDocuments,
+    hintHolder: input.hintHolder,
+    userNote: input.userNote,
+  });
+  return [single];
 }
 
 export async function askFamilyAdvisor(question: string): Promise<string> {

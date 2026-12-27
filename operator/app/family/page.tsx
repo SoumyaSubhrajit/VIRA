@@ -5,6 +5,8 @@ import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'rea
 import {
   ArrowLeft,
   Bell,
+  Camera,
+  CheckCircle2,
   Copy,
   FileText,
   Plus,
@@ -36,6 +38,47 @@ function fmtInr(value: number): string {
   return INR.format(Math.round(value || 0));
 }
 
+/**
+ * Shrinks oversized mobile camera photos cleanly to <= 1600px JPEG so
+ * multi-file mobile uploads stay well under Vercel 4.5 MB & Turso DB limits.
+ */
+async function compressImageForUpload(file: File): Promise<File> {
+  if (!file.type.startsWith('image/') || file.size <= 550 * 1024) {
+    return file;
+  }
+  try {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = url;
+      });
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return file;
+      ctx.drawImage(img, 0, 0, w, h);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.84),
+      );
+      if (!blob) return file;
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'scan';
+      return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } catch {
+    return file;
+  }
+}
+
 const HOLDER_FILTERS: Array<'All' | FamilyHolder> = ['All', 'Mom', 'Dad', 'Joint'];
 
 const QUICK_AI_PROMPTS = [
@@ -57,7 +100,10 @@ export default function FamilyVaultPage() {
   // Upload & AI Extraction state
   const [uploadHolderHint, setUploadHolderHint] = useState<FamilyHolder>('Mom');
   const [uploadNote, setUploadNote] = useState('');
+  const [separateMode, setSeparateMode] = useState<'auto_split' | 'single'>('auto_split');
   const [uploading, setUploading] = useState(false);
+  const [pendingDrafts, setPendingDrafts] = useState<ExtractedBondDraft[]>([]);
+  const [savingBatch, setSavingBatch] = useState(false);
 
   // Modal state
   const [modalMode, setModalMode] = useState<'draft' | 'manual' | 'inspect' | null>(null);
@@ -109,27 +155,98 @@ export default function FamilyVaultPage() {
     setErrorMsg('');
     setNoticeMsg('');
     try {
+      const compressed = await Promise.all(Array.from(selected).map((f) => compressImageForUpload(f)));
       const form = new FormData();
-      for (const file of Array.from(selected)) {
+      for (const file of compressed) {
         form.append('files', file);
       }
       form.append('hintHolder', uploadHolderHint);
+      form.append('separateMode', compressed.length > 1 ? separateMode : 'single');
       if (uploadNote.trim()) form.append('userNote', uploadNote.trim());
 
       const res = await fetch('/api/family/ingest', { method: 'POST', body: form });
-      const json = (await res.json()) as { ok?: boolean; draft?: ExtractedBondDraft; error?: string };
-      if (!res.ok || !json.ok || !json.draft) {
+      const json = (await res.json()) as {
+        ok?: boolean;
+        draft?: ExtractedBondDraft;
+        drafts?: ExtractedBondDraft[];
+        error?: string;
+      };
+      if (!res.ok || !json.ok || (!json.draft && !json.drafts?.length)) {
         throw new Error(json.error || 'Could not extract document.');
       }
-      setDraft(json.draft);
-      setSelectedPolicy(null);
-      setModalMode('draft');
+      const list = json.drafts && json.drafts.length > 0 ? json.drafts : [json.draft!];
+      if (list.length > 1) {
+        setPendingDrafts(list);
+        setNoticeMsg(`AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`);
+      } else {
+        setDraft(list[0]);
+        setSelectedPolicy(null);
+        setModalMode('draft');
+      }
       setUploadNote('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setUploading(false);
       e.target.value = '';
+    }
+  };
+
+  const handleSavePendingDraft = async (item: ExtractedBondDraft) => {
+    const res = await fetch('/api/family', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'create_policy',
+        policy: {
+          holder: item.holder,
+          category: item.category,
+          title: item.title,
+          issuer: item.issuer,
+          policyNumber: item.policyNumber,
+          nominee: item.nominee,
+          principalAmount: item.principalAmount,
+          currentValue: item.currentValue,
+          sumAssured: item.sumAssured,
+          maturityAmount: item.maturityAmount,
+          premiumAmount: item.premiumAmount,
+          premiumFrequency: item.premiumFrequency,
+          interestRate: item.interestRate,
+          startDate: item.startDate,
+          nextDueDate: item.nextDueDate,
+          maturityDate: item.maturityDate,
+          status: item.status,
+          plainSummary: item.plainSummary,
+          earlyExitRules: item.earlyExitRules,
+          claimChecklist: item.claimChecklist,
+          rawExtractedText: item.rawExtractedText,
+          attachDocumentIds: item.uploadedDocuments.map((d) => d.id),
+        },
+      }),
+    });
+    const json = (await res.json()) as { ok?: boolean; error?: string };
+    if (!res.ok || !json.ok) {
+      throw new Error(json.error || `Failed saving ${item.title}`);
+    }
+    setPendingDrafts((prev) => prev.filter((d) => d !== item));
+  };
+
+  const handleSaveAllPendingDrafts = async () => {
+    if (pendingDrafts.length === 0 || savingBatch) return;
+    setSavingBatch(true);
+    setErrorMsg('');
+    try {
+      const snapshotList = [...pendingDrafts];
+      for (const item of snapshotList) {
+        await handleSavePendingDraft(item);
+      }
+      setNoticeMsg(`Saved ${snapshotList.length} categorized documents into Cloud Family Vault.`);
+      await loadSnapshot(month || snapshot?.month);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Batch save failed.');
+      await loadSnapshot(month || snapshot?.month);
+    } finally {
+      setSavingBatch(false);
     }
   };
 
@@ -404,8 +521,8 @@ export default function FamilyVaultPage() {
               </strong>
             </div>
             <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-              Upload photos of old paper bonds (front &amp; back) or policy PDFs. VIRA extracts all numbers, maturity dates,
-              nominee info, and writes a plain-English explanation so you understand every scheme.
+              Snap or upload Aadhaar, PAN, bank passbooks, paper bonds, or policy PDFs from phone or laptop. Files store in the
+              cloud DB and AI reads, separates, and categorizes each one automatically.
             </p>
           </div>
 
@@ -421,21 +538,44 @@ export default function FamilyVaultPage() {
               <option value="Joint">Owner: Joint</option>
             </select>
 
+            <select
+              aria-label="Multi-file Grouping Mode"
+              className={styles.select}
+              value={separateMode}
+              onChange={(e) => setSeparateMode(e.target.value as 'auto_split' | 'single')}
+            >
+              <option value="auto_split">Separate Each Doc (Mixed Set)</option>
+              <option value="single">Combine 1 Doc (Front &amp; Back)</option>
+            </select>
+
             <input
               className={styles.input}
-              style={{ minWidth: '210px' }}
-              placeholder="Optional note (e.g. Mom's old LIC)"
+              style={{ minWidth: '185px' }}
+              placeholder="Optional note (e.g. Mom's KYC)"
               value={uploadNote}
               onChange={(e) => setUploadNote(e.target.value)}
             />
 
+            <label className="btn" style={{ cursor: uploading ? 'wait' : 'pointer' }}>
+              <Camera size={14} />
+              <span>Take Photo</span>
+              <input
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handleUploadFiles}
+                disabled={uploading}
+                style={{ display: 'none' }}
+              />
+            </label>
+
             <label className="btn active" style={{ cursor: uploading ? 'wait' : 'pointer' }}>
               <Upload size={14} />
-              <span>{uploading ? 'Reading Document...' : 'Upload Photo / PDF'}</span>
+              <span>{uploading ? 'Reading...' : 'Upload Photos / PDFs'}</span>
               <input
                 type="file"
                 multiple
-                accept=".pdf,image/jpeg,image/png,image/webp"
+                accept=".pdf,image/jpeg,image/png,image/webp,image/*"
                 onChange={handleUploadFiles}
                 disabled={uploading}
                 style={{ display: 'none' }}
@@ -443,6 +583,86 @@ export default function FamilyVaultPage() {
             </label>
           </div>
         </section>
+
+        {/* Multi-Document Separated Drafts Review */}
+        {pendingDrafts.length > 0 && (
+          <section className={styles.glassCard} style={{ padding: '1rem 1.25rem', borderColor: 'var(--lime)' }}>
+            <div className={styles.sectionHeader} style={{ marginBottom: '0.75rem' }}>
+              <div>
+                <h2 className={styles.sectionTitle}>
+                  Separated Documents Ready to Save ({pendingDrafts.length})
+                </h2>
+                <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                  AI categorized each file separately and stored the scan in the cloud DB. Review or save all in one tap.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn active"
+                  onClick={handleSaveAllPendingDrafts}
+                  disabled={savingBatch}
+                >
+                  <CheckCircle2 size={14} />
+                  <span>{savingBatch ? 'Saving All...' : `Save All ${pendingDrafts.length} to Cloud Vault`}</span>
+                </button>
+                <button type="button" className="btn" onClick={() => setPendingDrafts([])}>
+                  Dismiss
+                </button>
+              </div>
+            </div>
+            <div style={{ display: 'grid', gap: '0.75rem', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
+              {pendingDrafts.map((item, idx) => (
+                <article
+                  key={`${item.title}-${idx}`}
+                  style={{
+                    border: '1px solid var(--border-default)',
+                    borderRadius: '10px',
+                    padding: '0.85rem',
+                    background: 'var(--bg-inset)',
+                    display: 'grid',
+                    gap: '6px',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                    <span className={styles.badge}>{item.holder} · {FAMILY_CATEGORY_LABELS[item.category]}</span>
+                    <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                      {item.uploadedDocuments[0]?.originalName}
+                    </span>
+                  </div>
+                  <strong style={{ fontSize: '13px' }}>{item.title}</strong>
+                  <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    {item.issuer || 'Authority'} {item.policyNumber ? `· #${item.policyNumber}` : ''}
+                  </div>
+                  <p style={{ fontSize: '12px', lineHeight: 1.4 }}>{item.plainSummary}</p>
+                  <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setDraft(item);
+                        setSelectedPolicy(null);
+                        setModalMode('draft');
+                      }}
+                    >
+                      Edit / Inspect
+                    </button>
+                    <button
+                      type="button"
+                      className="btn active"
+                      onClick={async () => {
+                        await handleSavePendingDraft(item);
+                        await loadSnapshot(month || snapshot?.month);
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* Main 2-Column Workspace */}
         <div className={styles.workspace}>

@@ -47,6 +47,7 @@ async function ensureInitialized(): Promise<void> {
         await Promise.all([
           db.prepare('SELECT 1 FROM family_policies LIMIT 1').get(),
           db.prepare('SELECT 1 FROM family_documents LIMIT 1').get(),
+          db.prepare('SELECT 1 FROM family_document_blobs LIMIT 1').get(),
           db.prepare('SELECT 1 FROM family_monthly_entries LIMIT 1').get(),
           db.prepare('SELECT 1 FROM family_reminder_deliveries LIMIT 1').get(),
         ]);
@@ -98,6 +99,12 @@ async function ensureInitialized(): Promise<void> {
 
       CREATE INDEX IF NOT EXISTS idx_family_documents_policy
         ON family_documents(policy_id);
+
+      CREATE TABLE IF NOT EXISTS family_document_blobs (
+        doc_id TEXT PRIMARY KEY,
+        data_base64 TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS family_monthly_entries (
         id TEXT PRIMARY KEY,
@@ -164,7 +171,7 @@ type DocumentRow = {
   original_name: string;
   mime_type: string;
   size_bytes: number;
-  storage_kind: 'local' | 'blob';
+  storage_kind: 'local' | 'blob' | 'turso_db';
   storage_path: string;
   extracted_text?: string;
   uploaded_at: string;
@@ -443,12 +450,12 @@ export async function deleteFamilyPolicy(id: string): Promise<void> {
   await ensureInitialized();
   const db = await getSchedulerDb();
   const docs = await db.prepare(
-    'SELECT storage_kind, storage_path FROM family_documents WHERE policy_id = ?'
-  ).all<{ storage_kind: 'local' | 'blob'; storage_path: string }>(id);
-  await db.prepare('DELETE FROM family_documents WHERE policy_id = ?').run(id);
-  await db.prepare('DELETE FROM family_policies WHERE id = ?').run(id);
+    'SELECT id, storage_kind, storage_path FROM family_documents WHERE policy_id = ?'
+  ).all<{ id: string; storage_kind: 'local' | 'blob' | 'turso_db'; storage_path: string }>(id);
   for (const doc of docs) {
-    if (doc.storage_kind === 'blob') {
+    if (doc.storage_kind === 'turso_db') {
+      await db.prepare('DELETE FROM family_document_blobs WHERE doc_id = ?').run(doc.id).catch(() => null);
+    } else if (doc.storage_kind === 'blob') {
       const token = process.env.BLOB_READ_WRITE_TOKEN;
       if (token) {
         const { del } = await import('@vercel/blob');
@@ -458,6 +465,27 @@ export async function deleteFamilyPolicy(id: string): Promise<void> {
       await fs.promises.unlink(doc.storage_path).catch(() => null);
     }
   }
+  await db.prepare('DELETE FROM family_documents WHERE policy_id = ?').run(id);
+  await db.prepare('DELETE FROM family_policies WHERE id = ?').run(id);
+}
+
+export async function saveFamilyDocumentBlob(docId: string, bytes: Buffer): Promise<void> {
+  await ensureInitialized();
+  const db = await getSchedulerDb();
+  await db.prepare(`
+    INSERT INTO family_document_blobs (doc_id, data_base64, created_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(doc_id) DO UPDATE SET data_base64 = excluded.data_base64
+  `).run(docId, bytes.toString('base64'), new Date().toISOString());
+}
+
+export async function getFamilyDocumentBlob(docId: string): Promise<Buffer | null> {
+  await ensureInitialized();
+  const db = await getSchedulerDb();
+  const row = await db
+    .prepare('SELECT data_base64 FROM family_document_blobs WHERE doc_id = ?')
+    .get<{ data_base64: string }>(docId);
+  return row?.data_base64 ? Buffer.from(row.data_base64, 'base64') : null;
 }
 
 export async function saveFamilyDocumentRecord(input: {
@@ -466,7 +494,7 @@ export async function saveFamilyDocumentRecord(input: {
   originalName: string;
   mimeType: string;
   sizeBytes: number;
-  storageKind: 'local' | 'blob';
+  storageKind: 'local' | 'blob' | 'turso_db';
   storagePath: string;
   extractedText?: string;
 }): Promise<FamilyDocument> {
