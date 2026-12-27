@@ -47,7 +47,7 @@ export async function storeFamilyFile(input: {
     });
     storageKind = 'blob';
     storagePath = blob.pathname;
-  } else if (process.env.NODE_ENV !== 'production') {
+  } else if (!process.env.VERCEL) {
     const fullPath = path.join(familyDocsDirectory(), filename);
     await fs.writeFile(fullPath, input.bytes);
     storageKind = 'local';
