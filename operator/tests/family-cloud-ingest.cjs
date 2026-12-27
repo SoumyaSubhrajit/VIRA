@@ -30,6 +30,7 @@ require.extensions['.ts'] = (mod, file) =>
 const familyDb = require('../lib/family/db.ts');
 const storage = require('../lib/family/storage.ts');
 const ai = require('../lib/family/ai.ts');
+const pdfSplit = require('../lib/family/pdfSplit.ts');
 const types = require('../lib/family/types.ts');
 
 async function main() {
@@ -200,7 +201,62 @@ async function main() {
       global.fetch = failFetchSaved;
     }
 
-    console.log('PASS: Turso cloud document storage, Aadhaar/PAN/Bank categories, mixed batch separation, 3-PDF fallback, and blob cleanup verified.');
+    // 6. Split a 4-page mixed PDF (Aadhaar + PAN + Bank + Official Service Order) and categorize per page
+    const mixedDoc = await PDFDocument.create();
+    mixedDoc.addPage([400, 300]).drawText('UIDAI Aadhaar Card 1234 5678 9012 for Mom', { x: 20, y: 200, size: 12 });
+    mixedDoc.addPage([400, 300]).drawText('Income Tax Department PAN ABCDE1234F', { x: 20, y: 200, size: 12 });
+    mixedDoc.addPage([400, 300]).drawText('SBI Savings Bank Passbook Acct 3011223344 IFSC SBIN0001234', { x: 20, y: 200, size: 12 });
+    mixedDoc.addPage([400, 300]).drawText('Official Govt Office Order No. 45 Service Promotion Memo', { x: 20, y: 200, size: 12 });
+    const mixedBytes = Buffer.from(await mixedDoc.save());
+
+    const splitRes = await pdfSplit.splitMixedPdfToPages(mixedBytes, 'mixed_family_bundle.pdf');
+    assert.ok(splitRes);
+    assert.equal(splitRes.totalPages, 4);
+    assert.equal(splitRes.pages.length, 4);
+    assert.equal(splitRes.truncated, false);
+
+    const splitUploaded = [];
+    const splitFiles = [];
+    for (const p of splitRes.pages) {
+      const f = new File([p.bytes], p.name, { type: p.mimeType });
+      const stored = await storage.storeFamilyFile({
+        file: f,
+        bytes: p.bytes,
+        extractedText: p.extractedText,
+      });
+      assert.equal(stored.storageKind, 'turso_db');
+      splitUploaded.push(stored);
+      splitFiles.push({
+        name: p.name,
+        mimeType: p.mimeType,
+        bytes: p.bytes,
+        preExtractedText: p.extractedText,
+      });
+    }
+
+    const failFetch2 = global.fetch;
+    global.fetch = async () => ({
+      ok: false,
+      status: 429,
+      text: async () => 'quota exceeded',
+    });
+    try {
+      const mixedDrafts = await ai.analyzeBatchDocuments({
+        files: splitFiles,
+        uploadedDocuments: splitUploaded,
+        hintHolder: 'Mom',
+        separateMode: 'auto_split',
+      });
+      assert.equal(mixedDrafts.length, 4);
+      assert.equal(mixedDrafts[0].category, 'identity_kyc');
+      assert.equal(mixedDrafts[1].category, 'identity_kyc');
+      assert.equal(mixedDrafts[2].category, 'bank_account');
+      assert.equal(mixedDrafts[3].category, 'official_doc');
+    } finally {
+      global.fetch = failFetch2;
+    }
+
+    console.log('PASS: Turso cloud document storage, Aadhaar/PAN/Bank/Official categories, mixed PDF page splitting, 3-PDF fallback, and blob cleanup verified.');
   } finally {
     global.fetch = originalFetch;
     delete process.env.VERCEL;

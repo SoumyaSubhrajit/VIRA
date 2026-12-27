@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { analyzeBatchDocuments, extractPdfText, type InputUploadFile } from '@/lib/family/ai';
 import { attachDocumentsToPolicy } from '@/lib/family/db';
+import { splitMixedPdfToPages } from '@/lib/family/pdfSplit';
 import { isSupportedFamilyDocMime, storeFamilyFile } from '@/lib/family/storage';
 import type { FamilyDocument, FamilyHolder } from '@/lib/family/types';
 
@@ -45,6 +46,7 @@ export async function POST(request: NextRequest) {
 
     const parsedFiles: InputUploadFile[] = [];
     const uploadedDocs: FamilyDocument[] = [];
+    const warnings: string[] = [];
 
     for (const file of rawFiles) {
       if (file.size > MAX_FILE_BYTES) {
@@ -61,6 +63,38 @@ export async function POST(request: NextRequest) {
         );
       }
       const bytes = Buffer.from(await file.arrayBuffer());
+
+      // When uploading a multi-page or >3.5 MB scanned mixed PDF in auto_split mode,
+      // split into compact per-page files (text PDFs or compressed JPEGs) so Cloud DB & AI
+      // can read and categorize PAN, Aadhaar, Bank, Bonds, and Official pages separately.
+      if (safeMime === 'application/pdf' && !attachToPolicyId && separateMode === 'auto_split') {
+        const splitResult = await splitMixedPdfToPages(bytes, file.name).catch(() => null);
+        if (splitResult && splitResult.pages.length > 0) {
+          if (splitResult.truncated) {
+            warnings.push(
+              `${file.name} had ${splitResult.totalPages} pages; processed the first ${splitResult.pages.length} pages cleanly.`,
+            );
+          }
+          for (const pageItem of splitResult.pages) {
+            const pageFile = new File([new Uint8Array(pageItem.bytes)], pageItem.name, { type: pageItem.mimeType });
+            const stored = await storeFamilyFile({
+              file: pageFile,
+              bytes: pageItem.bytes,
+              policyId: null,
+              extractedText: pageItem.extractedText,
+            });
+            uploadedDocs.push(stored);
+            parsedFiles.push({
+              name: pageItem.name,
+              mimeType: pageItem.mimeType,
+              bytes: pageItem.bytes,
+              preExtractedText: pageItem.extractedText,
+            });
+          }
+          continue;
+        }
+      }
+
       const extractedText =
         safeMime === 'application/pdf' ? await extractPdfText(bytes).catch(() => '') : '';
 
@@ -95,7 +129,12 @@ export async function POST(request: NextRequest) {
       separateMode,
     });
 
-    return NextResponse.json({ ok: true, draft: drafts[0], drafts });
+    return NextResponse.json({
+      ok: true,
+      draft: drafts[0],
+      drafts,
+      warning: warnings.length > 0 ? warnings.join(' ') : undefined,
+    });
   } catch (error) {
     console.error('[api/family/ingest POST]', error);
     const message = error instanceof Error ? error.message : 'Document ingestion failed.';

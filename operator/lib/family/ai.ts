@@ -14,6 +14,7 @@ const VALID_HOLDERS = new Set<FamilyHolder>(['Mom', 'Dad', 'Joint']);
 const VALID_CATEGORIES = new Set<FamilyInstrumentCategory>([
   'identity_kyc',
   'bank_account',
+  'official_doc',
   'health_insurance',
   'life_insurance',
   'govt_bond',
@@ -83,6 +84,9 @@ function inferFallbackCategory(filename: string, text: string): FamilyInstrument
   if (/fixed deposit|\bfd\b|\brd\b|recurring deposit/.test(haystack)) {
     return 'fd_rd';
   }
+  if (/official|office|service|appointment|joining|relieving|order|circular|certificate|letter|affidavit|property|deed|registry|govt/.test(haystack)) {
+    return 'official_doc';
+  }
   return 'other';
 }
 
@@ -108,7 +112,7 @@ function buildFallbackDraft(input: {
     sumAssured: 0,
     maturityAmount: 0,
     premiumAmount: 0,
-    premiumFrequency: category === 'identity_kyc' || category === 'bank_account' ? 'none' : 'yearly',
+    premiumFrequency: category === 'identity_kyc' || category === 'bank_account' || category === 'official_doc' ? 'none' : 'yearly',
     interestRate: null,
     startDate: '',
     nextDueDate: '',
@@ -153,6 +157,10 @@ export async function analyzeUploadedBondDocuments(input: {
         });
       }
     } else if (f.mimeType.startsWith('image/')) {
+      const pageText = typeof f.preExtractedText === 'string' ? cleanExtractedPdfText(f.preExtractedText) : '';
+      if (pageText) {
+        textParts.push(`--- Page: ${f.name} ---\n${pageText.slice(0, 14_000)}`);
+      }
       const base64 = f.bytes.toString('base64');
       imageParts.push({
         name: f.name,
@@ -195,7 +203,7 @@ Read ALL provided document text and/or document photos carefully.
 Return ONLY valid JSON matching this exact schema:
 {
   "holder": "Mom" | "Dad" | "Joint",
-  "category": "identity_kyc" | "bank_account" | "health_insurance" | "life_insurance" | "govt_bond" | "post_office" | "fd_rd" | "pension_govt" | "other",
+  "category": "identity_kyc" | "bank_account" | "official_doc" | "health_insurance" | "life_insurance" | "govt_bond" | "post_office" | "fd_rd" | "pension_govt" | "other",
   "title": "Short clear document or instrument name (e.g. 'Mom Aadhaar Card', 'Mom PAN Card', 'SBI Pension Savings Account', 'LIC Jeevan Anand Policy', 'Star Health Optima')",
   "issuer": "Institution/Authority name (e.g. 'UIDAI', 'Income Tax Dept', 'SBI', 'LIC of India', 'India Post', 'RBI', 'CGHS')",
   "policyNumber": "Aadhaar/PAN/Account/IFSC/Policy/Certificate/Bond/PPO number or empty string",
@@ -221,6 +229,7 @@ Return ONLY valid JSON matching this exact schema:
 Categorization Rules:
 - Aadhaar Card, PAN Card, Voter ID, Passport, Ration Card, Senior Citizen Card -> category = "identity_kyc", premiumFrequency = "none".
 - Bank Passbook, Account Statement, Cancelled Cheque, Debit/ATM letter -> category = "bank_account", include Account No + IFSC + Branch in policyNumber & rawExtractedText.
+- Official letters, government office orders, service book pages, appointment/promotion/transfer memos, employment/retirement letters, property/legal certificates -> category = "official_doc", premiumFrequency = "none".
 - Health/Mediclaim/CGHS/Star/Niva Bupa/New India Health -> "health_insurance".
 - LIC / Term Life / Endowment / ULIP -> "life_insurance".
 - RBI Floating Rate / SGB / Govt Bonds -> "govt_bond".
@@ -354,9 +363,43 @@ Categorization Rules:
   };
 }
 
+function mergeMatchingDrafts(drafts: ExtractedBondDraft[]): ExtractedBondDraft[] {
+  if (drafts.length <= 1) return drafts;
+  const merged: ExtractedBondDraft[] = [];
+  for (const item of drafts) {
+    const normPolicy = item.policyNumber.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    const prev = merged[merged.length - 1];
+    const prevNorm = prev ? prev.policyNumber.replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
+    if (
+      prev &&
+      normPolicy.length >= 5 &&
+      normPolicy === prevNorm &&
+      prev.category === item.category &&
+      prev.holder === item.holder
+    ) {
+      prev.uploadedDocuments = [...prev.uploadedDocuments, ...item.uploadedDocuments];
+      prev.rawExtractedText = [prev.rawExtractedText, item.rawExtractedText].filter(Boolean).join('\n\n');
+      if (item.plainSummary && !prev.plainSummary.includes(item.plainSummary)) {
+        prev.plainSummary = `${prev.plainSummary}\n${item.plainSummary}`.trim();
+      }
+      prev.currentValue = Math.max(prev.currentValue, item.currentValue);
+      prev.principalAmount = Math.max(prev.principalAmount, item.principalAmount);
+      prev.sumAssured = Math.max(prev.sumAssured, item.sumAssured);
+      prev.maturityAmount = Math.max(prev.maturityAmount, item.maturityAmount);
+      prev.premiumAmount = Math.max(prev.premiumAmount, item.premiumAmount);
+      prev.nominee = prev.nominee || item.nominee;
+      prev.nextDueDate = prev.nextDueDate || item.nextDueDate;
+      prev.maturityDate = prev.maturityDate || item.maturityDate;
+    } else {
+      merged.push({ ...item });
+    }
+  }
+  return merged;
+}
+
 /**
  * Analyzes uploaded files either as a single combined instrument (front+back)
- * or separated per file (for mixed Aadhaar + PAN + Bank + Insurance mobile uploads).
+ * or separated per file/page (for mixed Aadhaar + PAN + Bank + Official + Bond uploads).
  */
 export async function analyzeBatchDocuments(input: {
   files: InputUploadFile[];
@@ -386,7 +429,7 @@ export async function analyzeBatchDocuments(input: {
     await Promise.all(
       Array.from({ length: Math.min(concurrency, input.files.length) }, () => worker()),
     );
-    return drafts;
+    return mergeMatchingDrafts(drafts);
   }
 
   const single = await analyzeUploadedBondDocuments({

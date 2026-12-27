@@ -188,32 +188,43 @@ export default function FamilyVaultPage() {
           ok?: boolean;
           draft?: ExtractedBondDraft;
           drafts?: ExtractedBondDraft[];
+          warning?: string;
           error?: string;
         }>(res);
         if (!res.ok || !json.ok || (!json.draft && !json.drafts?.length)) {
           throw new Error(json.error || `Could not extract document (HTTP ${res.status}).`);
         }
-        return json.drafts && json.drafts.length > 0 ? json.drafts : [json.draft!];
+        return {
+          drafts: json.drafts && json.drafts.length > 0 ? json.drafts : [json.draft!],
+          warning: json.warning,
+        };
       };
 
-      // In auto_split mode, upload each file in its own request so multi-PDF batches
-      // never exceed Vercel's 4.5 MB request body cap or serverless execution timeout.
+      // In auto_split mode, upload each selected file individually while preserving
+      // `separateMode: 'auto_split'` so multi-page mixed PDFs split page-by-page server-side.
       if (compressed.length > 1 && separateMode === 'auto_split') {
         const list: ExtractedBondDraft[] = [];
         const failures: string[] = [];
+        const warnings: string[] = [];
         for (let i = 0; i < compressed.length; i += 1) {
           const file = compressed[i];
           setUploadProgress(`Reading ${i + 1}/${compressed.length}: ${file.name}`);
           try {
-            const draftsForFile = await sendIngestRequest([file], 'single');
-            list.push(...draftsForFile);
+            const result = await sendIngestRequest([file], 'auto_split');
+            list.push(...result.drafts);
+            if (result.warning) warnings.push(result.warning);
           } catch (fileErr) {
             failures.push(`${file.name}: ${fileErr instanceof Error ? fileErr.message : 'failed'}`);
           }
         }
         if (list.length > 1) {
           setPendingDrafts((prev) => [...prev, ...list]);
-          setNoticeMsg(`AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`);
+          setNoticeMsg(
+            [
+              `AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`,
+              ...warnings,
+            ].join(' '),
+          );
         } else if (list.length === 1) {
           if (failures.length > 0) {
             setPendingDrafts((prev) => [...prev, ...list]);
@@ -222,6 +233,7 @@ export default function FamilyVaultPage() {
             setSelectedPolicy(null);
             setModalMode('draft');
           }
+          if (warnings.length > 0) setNoticeMsg(warnings.join(' '));
         }
         if (failures.length > 0) {
           setErrorMsg(failures.join(' | '));
@@ -231,18 +243,27 @@ export default function FamilyVaultPage() {
       }
 
       const totalBytes = compressed.reduce((sum, f) => sum + f.size, 0);
-      if (totalBytes > 4.2 * 1024 * 1024 && compressed.length > 1) {
+      if (totalBytes > 4.2 * 1024 * 1024 && compressed.length > 1 && separateMode === 'single') {
         throw new Error('Combined files exceed 4.2 MB in "Combine 1 Doc" mode. Switch to "Separate Each Doc" or upload smaller PDFs.');
       }
-      setUploadProgress(`Reading ${compressed[0]?.name ?? 'document'}...`);
-      const list = await sendIngestRequest(compressed, 'single');
+      setUploadProgress(`Splitting & reading ${compressed[0]?.name ?? 'document'}...`);
+      const singleResult = await sendIngestRequest(compressed, separateMode);
+      const list = singleResult.drafts;
       if (list.length > 1) {
         setPendingDrafts((prev) => [...prev, ...list]);
-        setNoticeMsg(`AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`);
+        setNoticeMsg(
+          [
+            `AI read & separated ${list.length} distinct documents and saved files to cloud DB. Review or Save All below.`,
+            singleResult.warning,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        );
       } else {
         setDraft(list[0]);
         setSelectedPolicy(null);
         setModalMode('draft');
+        if (singleResult.warning) setNoticeMsg(singleResult.warning);
       }
       setUploadNote('');
     } catch (err) {
@@ -583,8 +604,8 @@ export default function FamilyVaultPage() {
               </strong>
             </div>
             <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-              Snap or upload Aadhaar, PAN, bank passbooks, paper bonds, or policy PDFs from phone or laptop. Files store in the
-              cloud DB and AI reads, separates, and categorizes each one automatically.
+              Upload Aadhaar, PAN, bank passbooks, bonds, official files, or mixed multi-page PDFs from phone or laptop. Mixed PDFs
+              split page-by-page, compress to Cloud DB, and AI separates &amp; categorizes every document automatically.
             </p>
           </div>
 
@@ -690,6 +711,7 @@ export default function FamilyVaultPage() {
                     <span className={styles.badge}>{item.holder} · {FAMILY_CATEGORY_LABELS[item.category]}</span>
                     <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                       {item.uploadedDocuments[0]?.originalName}
+                      {item.uploadedDocuments.length > 1 ? ` (+${item.uploadedDocuments.length - 1})` : ''}
                     </span>
                   </div>
                   <strong style={{ fontSize: '13px' }}>{item.title}</strong>
@@ -697,7 +719,7 @@ export default function FamilyVaultPage() {
                     {item.issuer || 'Authority'} {item.policyNumber ? `· #${item.policyNumber}` : ''}
                   </div>
                   <p style={{ fontSize: '12px', lineHeight: 1.4 }}>{item.plainSummary}</p>
-                  <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
+                  <div style={{ display: 'flex', gap: '6px', marginTop: '4px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn"
@@ -723,6 +745,13 @@ export default function FamilyVaultPage() {
                       }}
                     >
                       Save
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setPendingDrafts((prev) => prev.filter((d) => d !== item))}
+                    >
+                      Remove
                     </button>
                   </div>
                 </article>

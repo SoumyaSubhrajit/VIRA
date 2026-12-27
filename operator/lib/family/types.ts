@@ -3,6 +3,7 @@ export type FamilyHolder = 'Mom' | 'Dad' | 'Joint';
 export type FamilyInstrumentCategory =
   | 'identity_kyc'
   | 'bank_account'
+  | 'official_doc'
   | 'health_insurance'
   | 'life_insurance'
   | 'govt_bond'
@@ -171,6 +172,7 @@ export interface ExtractedBondDraft {
 export const FAMILY_CATEGORY_LABELS: Record<FamilyInstrumentCategory, string> = {
   identity_kyc: 'Aadhaar / PAN / KYC',
   bank_account: 'Bank Account / Passbook',
+  official_doc: 'Official / Office File',
   health_insurance: 'Health Insurance',
   life_insurance: 'Life / LIC',
   govt_bond: 'Govt / RBI / SGB Bond',
