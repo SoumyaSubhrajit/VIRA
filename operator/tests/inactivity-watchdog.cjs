@@ -114,7 +114,29 @@ async function main() {
     assert.equal(pulseActive.activeToday, true);
     assert.equal(pulseActive.tier, 'active');
 
-    console.log('PASS: Cross-app inactivity pulse, 9:15 PM / 48h / 72h escalation, chat & email dedupe, and human check-in reply verified.');
+    // 6. Verify single & bulk alert dismissal persist properly
+    await db
+      .prepare(
+        "INSERT INTO monitoring_alerts (id, kind, severity, title, body, dedupe_key, email_sent, dismissed, created_at) VALUES (?, 'briefing', 'info', ?, 'Test body 1', 'test-d1', 0, 0, ?)",
+      )
+      .run('alert-d1', 'Test Alert 1', new Date().toISOString());
+    await db
+      .prepare(
+        "INSERT INTO monitoring_alerts (id, kind, severity, title, body, dedupe_key, email_sent, dismissed, created_at) VALUES (?, 'briefing', 'info', ?, 'Test body 2', 'test-d2', 0, 0, ?)",
+      )
+      .run('alert-d2', 'Test Alert 2', new Date().toISOString());
+
+    await monitor.dismissMonitoringAlert('alert-d1');
+    const afterSingleDismiss = await monitor.getMonitoringSnapshot();
+    assert.equal(afterSingleDismiss.alerts.some((a) => a.id === 'alert-d1'), false);
+    assert.equal(afterSingleDismiss.alerts.some((a) => a.id === 'alert-d2'), true);
+
+    const clearedCount = await monitor.dismissAllMonitoringAlerts();
+    assert.ok(clearedCount >= 1);
+    const afterBulkDismiss = await monitor.getMonitoringSnapshot();
+    assert.equal(afterBulkDismiss.alerts.length, 0);
+
+    console.log('PASS: Cross-app inactivity pulse, 9:15 PM / 48h / 72h escalation, chat & email dedupe, human check-in reply, and alert dismissal verified.');
   } finally {
     global.fetch = originalFetch;
   }

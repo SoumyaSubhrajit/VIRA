@@ -4,6 +4,7 @@ import { dispatchFinanceEmail } from '@/lib/finance/email';
 import { dispatchGymReminders } from '@/lib/gym/reminders';
 import { replyToInactivityCheckIn } from '@/lib/monitoring/inactivity';
 import {
+  dismissAllMonitoringAlerts,
   dismissMonitoringAlert,
   getMonitoringSnapshot,
   runInactivityWatchdog,
@@ -41,6 +42,12 @@ export async function POST(request: NextRequest) {
       await dismissMonitoringAlert(body.alertId);
       const snapshot = await getMonitoringSnapshot();
       return NextResponse.json({ ok: true, snapshot });
+    }
+
+    if (body.action === 'dismiss_all') {
+      const dismissedCount = await dismissAllMonitoringAlerts();
+      const snapshot = await getMonitoringSnapshot();
+      return NextResponse.json({ ok: true, dismissedCount, snapshot });
     }
 
     if (body.action === 'check_now') {

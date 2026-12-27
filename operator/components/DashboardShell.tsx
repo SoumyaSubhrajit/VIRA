@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import type { GymData, FinanceData, MemoryEntry } from '@/lib/types';
 import type { CommitmentsSummary, EnrichedCommitment } from '@/lib/finance/commitmentKinds';
@@ -42,6 +42,10 @@ export default function DashboardShell() {
   const [cmdResult, setCmdResult] = useState<string | null>(null);
   const [dueReminders, setDueReminders] = useState<Array<{ id: string; title: string; startTime: string }>>([]);
   const [monitoring, setMonitoring] = useState<MonitoringSnapshot | null>(null);
+  const [dismissingAlertIds, setDismissingAlertIds] = useState<string[]>([]);
+  const [dismissingAll, setDismissingAll] = useState(false);
+  const [alertError, setAlertError] = useState<string | null>(null);
+  const dismissedAlertIdsRef = useRef<Set<string>>(new Set());
   const [sseConnected, setSseConnected] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>('default');
   const [glassConfig, setGlassConfig] = useState<GlassConfig>(DEFAULT_GLASS_CONFIG);
@@ -89,6 +93,14 @@ export default function DashboardShell() {
     fetchData().finally(() => setLoadingInitial(false));
   }, []);
 
+  const applyFilteredSnapshot = useCallback((snapshot: MonitoringSnapshot) => {
+    const suppressed = dismissedAlertIdsRef.current;
+    const filteredAlerts = suppressed.size
+      ? snapshot.alerts.filter((a) => !suppressed.has(a.id))
+      : snapshot.alerts;
+    setMonitoring({ ...snapshot, alerts: filteredAlerts });
+  }, []);
+
   // Real-time SSE stream for due reminders, proactive alerts, and 24/7 heartbeat
   useEffect(() => {
     if (typeof window !== 'undefined' && 'Notification' in window) {
@@ -125,7 +137,7 @@ export default function DashboardShell() {
       }>;
     }) => {
       if (json.monitoring) {
-        setMonitoring(json.monitoring);
+        applyFilteredSnapshot(json.monitoring);
         if (json.monitoring.mood?.state) {
           document.documentElement.dataset.viraMood = json.monitoring.mood.state;
         }
@@ -143,7 +155,7 @@ export default function DashboardShell() {
               })
                 .then((r) => (r.ok ? r.json() : null))
                 .then((resJson: { snapshot?: MonitoringSnapshot } | null) => {
-                  if (resJson?.snapshot) setMonitoring(resJson.snapshot);
+                  if (resJson?.snapshot) applyFilteredSnapshot(resJson.snapshot);
                 })
                 .catch(() => null);
             }
@@ -196,7 +208,7 @@ export default function DashboardShell() {
       source.close();
       setSseConnected(false);
     };
-  }, []);
+  }, [applyFilteredSnapshot]);
 
   const dismissReminder = (id: string) => {
     try {
@@ -218,17 +230,61 @@ export default function DashboardShell() {
   };
 
   const dismissAlert = async (alertId: string) => {
+    if (dismissingAlertIds.includes(alertId) || dismissingAll) return;
+    const previousAlerts = monitoring?.alerts ?? [];
+    setAlertError(null);
+    dismissedAlertIdsRef.current.add(alertId);
+    setDismissingAlertIds((prev) => [...prev, alertId]);
     setMonitoring((prev) =>
       prev ? { ...prev, alerts: prev.alerts.filter((a) => a.id !== alertId) } : prev,
     );
-    const res = await fetch('/api/monitoring', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'dismiss', alertId }),
-    }).catch(() => null);
-    if (res?.ok) {
+    try {
+      const res = await fetch('/api/monitoring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'dismiss', alertId }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || `Dismiss failed (${res.status})`);
+      }
       const json = (await res.json()) as { snapshot?: MonitoringSnapshot };
-      if (json.snapshot) setMonitoring(json.snapshot);
+      if (json.snapshot) applyFilteredSnapshot(json.snapshot);
+    } catch (err) {
+      dismissedAlertIdsRef.current.delete(alertId);
+      setMonitoring((prev) => (prev ? { ...prev, alerts: previousAlerts } : prev));
+      setAlertError(err instanceof Error ? err.message : 'Failed to dismiss alert.');
+    } finally {
+      setDismissingAlertIds((prev) => prev.filter((id) => id !== alertId));
+    }
+  };
+
+  const dismissAllAlerts = async () => {
+    const currentAlerts = monitoring?.alerts ?? [];
+    if (currentAlerts.length === 0 || dismissingAll) return;
+    const ids = currentAlerts.map((a) => a.id);
+    setAlertError(null);
+    setDismissingAll(true);
+    for (const id of ids) dismissedAlertIdsRef.current.add(id);
+    setMonitoring((prev) => (prev ? { ...prev, alerts: [] } : prev));
+    try {
+      const res = await fetch('/api/monitoring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'dismiss_all' }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || `Dismiss all failed (${res.status})`);
+      }
+      const json = (await res.json()) as { snapshot?: MonitoringSnapshot };
+      if (json.snapshot) applyFilteredSnapshot(json.snapshot);
+    } catch (err) {
+      for (const id of ids) dismissedAlertIdsRef.current.delete(id);
+      setMonitoring((prev) => (prev ? { ...prev, alerts: currentAlerts } : prev));
+      setAlertError(err instanceof Error ? err.message : 'Failed to dismiss all alerts.');
+    } finally {
+      setDismissingAll(false);
     }
   };
 
@@ -253,7 +309,7 @@ export default function DashboardShell() {
           monitoring?: { briefingGenerated?: boolean };
         };
       };
-      if (json.snapshot) setMonitoring(json.snapshot);
+      if (json.snapshot) applyFilteredSnapshot(json.snapshot);
       if (!res.ok || !json.ok) {
         setDispatchNotice('Mail dispatch check failed — see server logs.');
       } else {
@@ -296,7 +352,7 @@ export default function DashboardShell() {
       }
       if (monRes?.ok) {
         const json = (await monRes.json()) as { snapshot?: MonitoringSnapshot };
-        if (json.snapshot) setMonitoring(json.snapshot);
+        if (json.snapshot) applyFilteredSnapshot(json.snapshot);
       }
     } catch (err) {
       console.error('Refresh failed', err);
@@ -360,7 +416,7 @@ export default function DashboardShell() {
     <div
       className="glass-stage"
       data-glass-wallpaper={glassConfig.wallpaper}
-      style={{ minHeight: '100vh' }}
+      style={{ minHeight: '100vh', maxWidth: '100%', overflowX: 'clip' }}
     >
       {/* Top Navigation Bar */}
       <header
@@ -386,13 +442,14 @@ export default function DashboardShell() {
             margin: '0 auto',
             padding: '0.85rem 1.5rem',
             display: 'flex',
+            flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: '1rem',
+            gap: '0.75rem 1rem',
           }}
         >
           {/* Brand & Nav Pills */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '2rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem 1.5rem', minWidth: 0 }}>
             <Link
               href="/"
               style={{
@@ -438,7 +495,7 @@ export default function DashboardShell() {
             </Link>
 
             {/* Navigation links */}
-            <nav style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <nav style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px', minWidth: 0 }}>
               <Link
                 href="/"
                 style={{
@@ -555,7 +612,7 @@ export default function DashboardShell() {
           </div>
 
           {/* Right Status Actions */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.65rem', minWidth: 0 }}>
             <div
               style={{
                 display: 'flex',
@@ -644,21 +701,24 @@ export default function DashboardShell() {
       {/* Main Workspace */}
       <main
         style={{
+          width: '100%',
           maxWidth: '1440px',
           margin: '0 auto',
           padding: '2rem 1.5rem 3rem',
           display: 'flex',
           flexDirection: 'column',
           gap: '1.75rem',
+          boxSizing: 'border-box',
         }}
       >
         {/* Minimal One-Line AI Command Bar */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
           <form
             onSubmit={handleCommand}
             className={glassActive ? 'glass-surface' : undefined}
             style={{
               display: 'flex',
+              flexWrap: 'wrap',
               alignItems: 'center',
               gap: '8px',
               background: 'var(--bg-panel)',
@@ -674,7 +734,8 @@ export default function DashboardShell() {
               onChange={(e) => setCmdText(e.target.value)}
               placeholder='Ask VIRA or run a command (e.g. "Remind me to pay WiFi bill tomorrow 10am", "Log weight 78.5kg", "How much did I spend on food?")'
               style={{
-                flex: 1,
+                flex: '1 1 220px',
+                minWidth: 0,
                 border: 'none',
                 outline: 'none',
                 background: 'transparent',
@@ -759,11 +820,41 @@ export default function DashboardShell() {
               {dispatchNotice}
             </div>
           )}
+          {alertError && (
+            <div style={{ fontSize: '12px', color: '#ef4444', fontWeight: 500, paddingLeft: '6px' }}>
+              Alert action error: {alertError}
+            </div>
+          )}
+          {(monitoring?.alerts?.length ?? 0) > 1 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                padding: '2px 4px',
+                fontSize: '11.5px',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span>{monitoring?.alerts.length} active alerts</span>
+              <button
+                type="button"
+                onClick={() => void dismissAllAlerts()}
+                disabled={dismissingAll}
+                className="btn"
+                style={{ height: '24px', padding: '0 10px', fontSize: '11px', flexShrink: 0 }}
+              >
+                {dismissingAll ? 'Dismissing...' : 'Dismiss All'}
+              </button>
+            </div>
+          )}
           {(monitoring?.alerts ?? []).map((alert: MonitoringAlert) => {
             const isPriority = alert.severity === 'priority';
             const isWarning = alert.severity === 'warning';
             const accent = isPriority ? '#ef4444' : isWarning ? 'var(--amber)' : 'var(--lime)';
             const bg = isPriority ? 'rgba(239, 68, 68, 0.1)' : isWarning ? 'var(--amber-dim)' : 'rgba(163, 198, 57, 0.08)';
+            const isDismissing = dismissingAlertIds.includes(alert.id);
             return (
               <div
                 key={alert.id}
@@ -772,6 +863,9 @@ export default function DashboardShell() {
                   alignItems: 'flex-start',
                   justifyContent: 'space-between',
                   gap: '12px',
+                  width: '100%',
+                  minWidth: 0,
+                  boxSizing: 'border-box',
                   background: bg,
                   border: `1px solid ${accent}`,
                   borderRadius: '10px',
@@ -779,7 +873,7 @@ export default function DashboardShell() {
                   fontSize: '13px',
                 }}
               >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}>
                   <div style={{ fontWeight: 700, color: accent, fontSize: '12px', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
                     {alert.kind} · {alert.title}
                   </div>
@@ -790,10 +884,11 @@ export default function DashboardShell() {
                 <button
                   type="button"
                   onClick={() => void dismissAlert(alert.id)}
+                  disabled={isDismissing || dismissingAll}
                   className="btn"
                   style={{ height: '26px', padding: '0 10px', fontSize: '11px', flexShrink: 0 }}
                 >
-                  Dismiss
+                  {isDismissing ? 'Dismissing...' : 'Dismiss'}
                 </button>
               </div>
             );
@@ -806,16 +901,19 @@ export default function DashboardShell() {
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: '12px',
+                width: '100%',
+                minWidth: 0,
+                boxSizing: 'border-box',
                 background: 'var(--amber-dim)',
                 border: '1px solid var(--amber)',
                 borderRadius: '10px',
                 padding: '10px 14px',
               }}
             >
-              <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+              <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}>
                 🔔 Reminder ({rem.startTime}): {rem.title}
               </div>
-              <div style={{ display: 'flex', gap: '8px' }}>
+              <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
                 <button
                   type="button"
                   className="btn"
@@ -841,7 +939,7 @@ export default function DashboardShell() {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
             gap: '1.5rem',
             alignItems: 'start',
           }}

@@ -731,3 +731,10 @@ export async function dismissMonitoringAlert(id: string): Promise<void> {
   const db = await getSchedulerDb();
   await db.run('UPDATE monitoring_alerts SET dismissed = 1 WHERE id = ?', id);
 }
+
+export async function dismissAllMonitoringAlerts(): Promise<number> {
+  await ensureMonitoringTables();
+  const db = await getSchedulerDb();
+  const res = await db.run('UPDATE monitoring_alerts SET dismissed = 1 WHERE dismissed = 0');
+  return Number(res.changes ?? 0);
+}
