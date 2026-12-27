@@ -26,6 +26,7 @@ require.extensions['.ts'] = (mod, file) =>
   );
 
 const tailor = require('../lib/career/tailor.ts');
+const linkedin = require('../lib/career/linkedin.ts');
 const resumeCore = require('../lib/career/resumeCore.ts');
 const resumePdf = require('../lib/career/resumePdf.ts');
 const plannerDb = require('../lib/planner/db.ts');
@@ -173,7 +174,45 @@ async function main() {
     assert.equal(historyPackets.length, 21); // Aon India + 20 batch packets
     assert.equal(historyApps.length, 21);
 
-    console.log('PASS: Hybrid AI + deterministic resume tailoring, gap detection, WinAnsi PDF bytes, 20-company DB history, and digest email verified.');
+    // 5. Verify LinkedIn company targeting links, <=298 char note, checklist & milestones
+    const li = linkedin.buildLinkedInTargets({
+      company: 'Groww (India)',
+      role: 'SDET - Automation Engineer (Playwright)',
+      track: 'automation_sdet',
+      location: 'Bengaluru, India',
+    });
+    assert.equal(li.companyQuery, 'Groww');
+    assert.ok(li.hiringManagersUrl.includes('linkedin.com/search/results/people'));
+    assert.ok(li.recruitersAndPeersUrl.includes('Technical%20Recruiter'));
+    assert.ok(li.connectionNote.length <= 298, `Note too long: ${li.connectionNote.length}`);
+    assert.ok(capturedEmails[0].html.includes('LinkedIn Managers'), 'Email must include LinkedIn Manager links');
+
+    await tailor.markLinkedInRequested(packet1.id, true);
+    const summary = await tailor.getCareerDailyChecklistAndMilestones();
+    assert.equal(summary.appsToday, 1);
+    assert.equal(summary.linkedinToday, 1);
+    assert.equal(summary.submittedTotal, 1);
+    assert.equal(summary.milestones.length, 4);
+
+    // 6. Verify 08:30 IST automated daily career digest cron + same-day dedupe
+    const beforeWindow = new Date('2026-12-27T02:50:00.000Z'); // 08:20 AM IST
+    const earlyRun = await tailor.dispatchDailyCareerDigestCron(beforeWindow, { allowAi: false, limit: 20 });
+    assert.equal(earlyRun.skipped, true);
+    assert.equal(earlyRun.reason, 'before_0830_ist');
+
+    const activeWindow = new Date('2026-12-27T03:05:00.000Z'); // 08:35 AM IST
+    const liveRun = await tailor.dispatchDailyCareerDigestCron(activeWindow, { allowAi: false, limit: 20 });
+    assert.equal(liveRun.skipped, false);
+    assert.equal(liveRun.preparedCount, 20);
+    assert.equal(liveRun.emailSent, true);
+    assert.equal(capturedEmails.length, 2);
+
+    const dupRun = await tailor.dispatchDailyCareerDigestCron(activeWindow, { allowAi: false, limit: 20 });
+    assert.equal(dupRun.skipped, true);
+    assert.equal(dupRun.reason, 'already_sent_today');
+    assert.equal(capturedEmails.length, 2);
+
+    console.log('PASS: Hybrid AI tailoring, WinAnsi PDF, 20-company DB history, LinkedIn targets/notes, daily checklist & milestones, and 08:30 IST auto-digest verified.');
   } finally {
     global.fetch = originalFetch;
   }

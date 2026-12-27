@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  getCareerDailyChecklistAndMilestones,
   listTailoredPackets,
+  markLinkedInRequested,
   prepareBatchPacketsAndEmail,
   sendCareerPacketsEmail,
   tailorResumeForJob,
@@ -13,13 +15,18 @@ import { listJobApplications } from '@/lib/planner/db';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
+async function loadCareerTailorState() {
+  const [packets, applications, summary] = await Promise.all([
+    listTailoredPackets(100),
+    listJobApplications(),
+    getCareerDailyChecklistAndMilestones(),
+  ]);
+  return { packets, applications, summary };
+}
+
 export async function GET() {
   try {
-    const [packets, applications] = await Promise.all([
-      listTailoredPackets(100),
-      listJobApplications(),
-    ]);
-    return NextResponse.json({ packets, applications });
+    return NextResponse.json(await loadCareerTailorState());
   } catch (error) {
     console.error('[api/career/tailor GET]', error);
     return NextResponse.json(
@@ -62,27 +69,19 @@ export async function POST(request: NextRequest) {
         salaryHint: typeof body.salaryHint === 'string' ? body.salaryHint : undefined,
       });
 
-      const [packets, applications] = await Promise.all([
-        listTailoredPackets(100),
-        listJobApplications(),
-      ]);
-
-      return NextResponse.json({ ok: true, packet, packets, applications });
+      const state = await loadCareerTailorState();
+      return NextResponse.json({ ok: true, packet, ...state });
     }
 
     if (action === 'batch_prepare_and_email') {
       const limit = Math.max(1, Math.min(30, Number(body.limit ?? 20) || 20));
       const sendEmail = body.sendEmail !== false;
       const result = await prepareBatchPacketsAndEmail({ limit, sendEmail });
-      const [packets, applications] = await Promise.all([
-        listTailoredPackets(100),
-        listJobApplications(),
-      ]);
+      const state = await loadCareerTailorState();
       return NextResponse.json({
         ok: true,
         ...result,
-        packets,
-        applications,
+        ...state,
       });
     }
 
@@ -94,11 +93,19 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'id and status are required' }, { status: 400 });
       }
       const updated = await updateTailoredPacketStatus(id, status, notes);
-      const [packets, applications] = await Promise.all([
-        listTailoredPackets(100),
-        listJobApplications(),
-      ]);
-      return NextResponse.json({ ok: true, updated, packets, applications });
+      const state = await loadCareerTailorState();
+      return NextResponse.json({ ok: true, updated, ...state });
+    }
+
+    if (action === 'mark_linkedin_sent') {
+      const id = String(body.id ?? '');
+      const sent = body.sent !== false;
+      if (!id) {
+        return NextResponse.json({ error: 'id is required' }, { status: 400 });
+      }
+      const updated = await markLinkedInRequested(id, sent);
+      const state = await loadCareerTailorState();
+      return NextResponse.json({ ok: true, updated, ...state });
     }
 
     if (action === 'email_history') {

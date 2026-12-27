@@ -15,16 +15,20 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Target,
+  Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Progress } from '@/components/ui/progress';
 import type {
   CareerJobListing,
   CareerJobRadarPayload,
   JobTrack,
 } from '@/lib/career/jobRadar';
-import type { PacketStatus, TailoredResumePacket } from '@/lib/career/tailor';
+import { buildLinkedInTargets, VERIFIED_SEARCH_SHORTCUTS } from '@/lib/career/linkedin';
+import type { CareerDailySummary, PacketStatus, TailoredResumePacket } from '@/lib/career/tailor';
 import type { JobApplication, JobApplicationStatus } from '@/lib/planner/types';
 
 type JobsApiResponse = CareerJobRadarPayload & {
@@ -52,6 +56,7 @@ export function JobRadarTab({
 }) {
   const [payload, setPayload] = useState<JobsApiResponse | null>(null);
   const [packets, setPackets] = useState<TailoredResumePacket[]>([]);
+  const [summary, setSummary] = useState<CareerDailySummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [bgSyncing, setBgSyncing] = useState(false);
@@ -114,8 +119,12 @@ export function JobRadarTab({
         }
       }
       if (tailorRes.ok) {
-        const tJson = (await tailorRes.json()) as { packets?: TailoredResumePacket[] };
+        const tJson = (await tailorRes.json()) as {
+          packets?: TailoredResumePacket[];
+          summary?: CareerDailySummary;
+        };
         if (Array.isArray(tJson.packets)) setPackets(tJson.packets);
+        if (tJson.summary) setSummary(tJson.summary);
       }
     } finally {
       setLoading(false);
@@ -183,6 +192,9 @@ export function JobRadarTab({
         return;
       }
       if (json.packets) setPackets(json.packets);
+      if ((json as { summary?: CareerDailySummary }).summary) {
+        setSummary((json as { summary?: CareerDailySummary }).summary!);
+      }
       if (json.applications) {
         setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
       }
@@ -230,6 +242,9 @@ export function JobRadarTab({
         return;
       }
       if (json.packets) setPackets(json.packets);
+      if ((json as { summary?: CareerDailySummary }).summary) {
+        setSummary((json as { summary?: CareerDailySummary }).summary!);
+      }
       if (json.applications) {
         setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
       }
@@ -274,6 +289,9 @@ export function JobRadarTab({
         return;
       }
       if (json.packets) setPackets(json.packets);
+      if ((json as { summary?: CareerDailySummary }).summary) {
+        setSummary((json as { summary?: CareerDailySummary }).summary!);
+      }
       if (json.applications) {
         setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
       }
@@ -332,6 +350,25 @@ export function JobRadarTab({
       if (json.applications) {
         setPayload((prev) => (prev ? { ...prev, applications: json.applications } : prev));
       }
+    }
+  }
+
+  async function handleToggleLinkedInSent(id: string, sent: boolean) {
+    const res = await fetch('/api/career/tailor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'mark_linkedin_sent', id, sent }),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      updated?: TailoredResumePacket;
+      packets?: TailoredResumePacket[];
+      summary?: CareerDailySummary;
+    };
+    if (res.ok && json.packets) {
+      setPackets(json.packets);
+      if (selectedPacket?.id === id && json.updated) setSelectedPacket(json.updated);
+      if (json.summary) setSummary(json.summary);
     }
   }
 
@@ -591,6 +628,66 @@ export function JobRadarTab({
         </div>
       )}
 
+      {/* Daily Checklist & 12+ LPA Switch Milestones */}
+      {summary && (
+        <Card>
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <Target className="h-4 w-4 text-emerald-600" />
+                Daily Checklist ({summary.dateKey}) &amp; 12+ LPA Switch Milestones
+              </CardTitle>
+              <Badge variant={summary.autoBatchSentToday ? 'success' : 'muted'}>
+                {summary.autoBatchSentToday ? '08:30 AM Auto-Batch Sent' : '08:30 AM Auto-Batch Armed'}
+              </Badge>
+            </div>
+            <CardDescription>
+              Track everyday submissions, LinkedIn referral asks, and overall momentum from DB history.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-3 text-xs">
+              <div className="rounded-lg border border-border bg-muted/25 p-3 space-y-1.5">
+                <div className="flex items-center justify-between font-medium">
+                  <span>Apps Submitted Today</span>
+                  <span className="tabular-nums font-bold">{summary.appsToday}/{summary.appsTarget}</span>
+                </div>
+                <Progress value={Math.min(100, Math.round((summary.appsToday / summary.appsTarget) * 100))} />
+              </div>
+              <div className="rounded-lg border border-border bg-muted/25 p-3 space-y-1.5">
+                <div className="flex items-center justify-between font-medium">
+                  <span>LinkedIn Referrals Today</span>
+                  <span className="tabular-nums font-bold">{summary.linkedinToday}/{summary.linkedinTarget}</span>
+                </div>
+                <Progress value={Math.min(100, Math.round((summary.linkedinToday / summary.linkedinTarget) * 100))} />
+              </div>
+              <div className="rounded-lg border border-border bg-muted/25 p-3 space-y-1">
+                <div className="flex items-center justify-between font-medium">
+                  <span>Total Funnel</span>
+                  <span className="tabular-nums font-bold">{summary.submittedTotal} Apps</span>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {summary.linkedinTotal} LinkedIn sent · {summary.interviewsTotal} interviews · {summary.offersTotal} offers
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              {summary.milestones.map((m) => (
+                <div key={m.id} className="rounded-lg border border-border bg-background/60 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-semibold">
+                    <span className="truncate">{m.label}</span>
+                    <Badge variant={m.done ? 'success' : 'muted'}>{m.pct}%</Badge>
+                  </div>
+                  <Progress value={m.pct} />
+                  <p className="text-[10px] text-muted-foreground">{m.detail}</p>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Paste Any JD / URL Tailor Studio */}
       <Card>
         <CardHeader className="pb-3">
@@ -601,6 +698,20 @@ export function JobRadarTab({
           <CardDescription>
             No fragile XPaths: paste a job URL or JD text, generate a JD-matched 1-page ATS PDF + answers, and save to DB history.
           </CardDescription>
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {VERIFIED_SEARCH_SHORTCUTS.map((sc) => (
+              <a
+                key={sc.label}
+                href={sc.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={sc.note}
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-[11px] font-medium hover:bg-muted/60"
+              >
+                {sc.label} <ExternalLink className="h-3 w-3" />
+              </a>
+            ))}
+          </div>
         </CardHeader>
         <CardContent>
           <form onSubmit={handlePasteTailor} className="space-y-2.5">
@@ -741,6 +852,56 @@ export function JobRadarTab({
                 <Copy className="h-3 w-3" />
                 {copiedId === `dm-${selectedPacket.id}` ? 'Copied!' : 'Copy DM'}
               </Button>
+            </div>
+            <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                  <Users className="h-3.5 w-3.5 text-sky-600" />
+                  Who to Talk To on LinkedIn ({selectedPacket.linkedin.companyQuery})
+                </div>
+                <Button
+                  size="sm"
+                  variant={selectedPacket.linkedinRequested ? 'default' : 'outline'}
+                  onClick={() =>
+                    handleToggleLinkedInSent(selectedPacket.id, !selectedPacket.linkedinRequested)
+                  }
+                >
+                  <CheckCircle2 className="h-3 w-3" />
+                  {selectedPacket.linkedinRequested ? 'LinkedIn Sent ✓' : 'Mark LinkedIn Sent'}
+                </Button>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                <strong>Connect Note ({selectedPacket.linkedin.connectionNote.length}/300 chars):</strong>{' '}
+                {selectedPacket.linkedin.connectionNote}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={selectedPacket.linkedin.hiringManagersUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2.5 text-[11px] font-medium hover:bg-muted/40"
+                >
+                  Find Eng/QA Managers <ExternalLink className="h-3 w-3" />
+                </a>
+                <a
+                  href={selectedPacket.linkedin.recruitersAndPeersUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2.5 text-[11px] font-medium hover:bg-muted/40"
+                >
+                  Find Recruiters / Peers <ExternalLink className="h-3 w-3" />
+                </a>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    handleCopyText(`li-${selectedPacket.id}`, selectedPacket.linkedin.connectionNote)
+                  }
+                >
+                  <Copy className="h-3 w-3" />
+                  {copiedId === `li-${selectedPacket.id}` ? 'Copied Note!' : 'Copy Connect Note'}
+                </Button>
+              </div>
             </div>
           </CardContent>
         </Card>
@@ -884,9 +1045,43 @@ export function JobRadarTab({
                   </div>
 
                   <p className="text-xs text-muted-foreground">{job.whyGoodFit}</p>
-                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                    <strong>Strategy:</strong> {job.bestStrategy}
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                      <strong>Strategy:</strong> {job.bestStrategy}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      {(() => {
+                        const li =
+                          packet?.linkedin ??
+                          buildLinkedInTargets({
+                            company: job.company,
+                            role: job.title,
+                            track: job.track,
+                            location: job.location,
+                          });
+                        return (
+                          <>
+                            <a
+                              href={li.hiringManagersUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-sky-600 hover:underline"
+                            >
+                              <Users className="h-3 w-3" /> Managers
+                            </a>
+                            <a
+                              href={li.recruitersAndPeersUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-sky-600 hover:underline"
+                            >
+                              Recruiters <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </div>
                 </CardContent>
               </Card>
             );
@@ -922,6 +1117,15 @@ export function JobRadarTab({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button size="sm" variant="outline" onClick={() => setSelectedPacket(pkt)}>
                     Preview
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={pkt.linkedinRequested ? 'default' : 'outline'}
+                    onClick={() => handleToggleLinkedInSent(pkt.id, !pkt.linkedinRequested)}
+                    title={pkt.linkedin.connectionNote}
+                  >
+                    <Users className="h-3 w-3" />
+                    {pkt.linkedinRequested ? 'LI Sent ✓' : 'Mark LI Sent'}
                   </Button>
                   <a
                     href={`/api/career/resume-pdf?packetId=${encodeURIComponent(pkt.id)}`}

@@ -3,6 +3,7 @@ import { callOpenAIJson } from '@/lib/ai/openai';
 import { sendViraMail, viraAppUrl, type ViraMailDispatchResult } from '@/lib/mail/deliver';
 import {
   createJobApplication,
+  istTodayKey,
   listJobApplications,
   updateJobApplicationStatus,
 } from '@/lib/planner/db';
@@ -12,10 +13,12 @@ import {
   analyzeBestStrategy,
   computePostingTiming,
   getCareerJobRadar,
+  isCareerJobRadarStale,
   refreshCareerJobRadar,
   type CareerJobListing,
   type JobTrack,
 } from './jobRadar';
+import { buildLinkedInTargets, type LinkedInTargetLinks } from './linkedin';
 import { TRACK_TEMPLATES, VERIFIED_RESUME } from './resumeCore';
 
 export type PacketStatus = 'ready_to_submit' | 'applied' | 'interview' | 'offer' | 'rejected';
@@ -47,11 +50,39 @@ export interface TailoredResumePacket {
   jdSnippet: string;
   postingTiming: string;
   bestStrategy: string;
+  linkedinRequested: boolean;
+  linkedinRequestedAt: string;
+  linkedin: LinkedInTargetLinks;
   usedAi: boolean;
   status: PacketStatus;
   applicationId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CareerMilestone {
+  id: string;
+  label: string;
+  current: number;
+  target: number;
+  pct: number;
+  done: boolean;
+  detail: string;
+}
+
+export interface CareerDailySummary {
+  dateKey: string;
+  appsToday: number;
+  appsTarget: number;
+  linkedinToday: number;
+  linkedinTarget: number;
+  readyPacketsCount: number;
+  autoBatchSentToday: boolean;
+  submittedTotal: number;
+  linkedinTotal: number;
+  interviewsTotal: number;
+  offersTotal: number;
+  milestones: CareerMilestone[];
 }
 
 export interface TailorJobInput {
@@ -101,6 +132,8 @@ interface PacketRow {
   jd_snippet: string;
   posting_timing?: string;
   best_strategy?: string;
+  linkedin_requested?: number;
+  linkedin_requested_at?: string;
   used_ai: number;
   status: PacketStatus;
   application_id: string | null;
@@ -149,7 +182,9 @@ export async function ensureTailorTables(): Promise<void> {
     const db = await getSchedulerDb();
     if (process.env.TURSO_DATABASE_URL) {
       try {
-        await db.prepare('SELECT id, posting_timing, best_strategy FROM career_tailored_packets LIMIT 1').get();
+        await db
+          .prepare('SELECT id, posting_timing, best_strategy, linkedin_requested, linkedin_requested_at FROM career_tailored_packets LIMIT 1')
+          .get();
         return;
       } catch {
         // fall through to DDL / migration
@@ -179,6 +214,8 @@ export async function ensureTailorTables(): Promise<void> {
         jd_snippet TEXT NOT NULL DEFAULT '',
         posting_timing TEXT NOT NULL DEFAULT '',
         best_strategy TEXT NOT NULL DEFAULT '',
+        linkedin_requested INTEGER NOT NULL DEFAULT 0,
+        linkedin_requested_at TEXT NOT NULL DEFAULT '',
         used_ai INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'ready_to_submit',
         application_id TEXT,
@@ -195,6 +232,8 @@ export async function ensureTailorTables(): Promise<void> {
     for (const colSql of [
       "ALTER TABLE career_tailored_packets ADD COLUMN posting_timing TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE career_tailored_packets ADD COLUMN best_strategy TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE career_tailored_packets ADD COLUMN linkedin_requested INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE career_tailored_packets ADD COLUMN linkedin_requested_at TEXT NOT NULL DEFAULT ''",
     ]) {
       await db.exec(colSql).catch(() => null);
     }
@@ -252,6 +291,14 @@ function mapPacket(row: PacketRow): TailoredResumePacket {
     jdSnippet: row.jd_snippet,
     postingTiming: row.posting_timing?.trim() || 'Active posting',
     bestStrategy: row.best_strategy?.trim() || fallbackStrategy,
+    linkedinRequested: Number(row.linkedin_requested ?? 0) === 1,
+    linkedinRequestedAt: row.linkedin_requested_at?.trim() || '',
+    linkedin: buildLinkedInTargets({
+      company: row.company,
+      role: row.role,
+      track: row.track,
+      location: row.location,
+    }),
     usedAi: Number(row.used_ai) === 1,
     status: row.status,
     applicationId: row.application_id,
@@ -887,6 +934,131 @@ export async function updateTailoredPacketStatus(
   return updated;
 }
 
+export async function markLinkedInRequested(id: string, sent = true): Promise<TailoredResumePacket> {
+  await ensureTailorTables();
+  const db = await getSchedulerDb();
+  const existing = await db
+    .prepare('SELECT id FROM career_tailored_packets WHERE id = ?')
+    .get<{ id: string }>(id);
+  if (!existing) throw new Error('Tailored packet not found.');
+
+  const now = new Date().toISOString();
+  const sentDateKey = sent ? istTodayKey() : '';
+  await db
+    .prepare('UPDATE career_tailored_packets SET linkedin_requested = ?, linkedin_requested_at = ?, updated_at = ? WHERE id = ?')
+    .run(sent ? 1 : 0, sentDateKey, now, id);
+
+  const updated = await getTailoredPacketById(id);
+  if (!updated) throw new Error('Tailored packet missing after LinkedIn update.');
+  return updated;
+}
+
+function istTimeMinutes(now = new Date()): number {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const h = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+  const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  return h * 60 + m;
+}
+
+export async function getCareerDailyChecklistAndMilestones(now = new Date()): Promise<CareerDailySummary> {
+  await ensureTailorTables();
+  const db = await getSchedulerDb();
+  const dateKey = istTodayKey(now);
+
+  const [packets, applications, metaRow] = await Promise.all([
+    listTailoredPackets(250),
+    listJobApplications().catch(() => []),
+    db
+      .prepare("SELECT value_json FROM career_job_meta WHERE key = 'daily_digest_last_date'")
+      .get<{ value_json: string }>()
+      .catch(() => undefined),
+  ]);
+
+  const appsToday = applications.filter(
+    (a) => a.status !== 'target' && a.status !== 'rejected' && a.appliedDate === dateKey,
+  ).length;
+  const submittedTotal = applications.filter((a) => a.status !== 'target' && a.status !== 'rejected').length;
+  const interviewsTotal = applications.filter((a) => a.status === 'interview' || a.status === 'offer').length;
+  const offersTotal = applications.filter((a) => a.status === 'offer').length;
+
+  const linkedinToday = packets.filter(
+    (p) => p.linkedinRequested && p.linkedinRequestedAt.startsWith(dateKey),
+  ).length;
+  const linkedinTotal = packets.filter((p) => p.linkedinRequested).length;
+  const readyPacketsCount = packets.filter((p) => p.status === 'ready_to_submit').length;
+
+  let autoBatchSentToday = false;
+  if (metaRow?.value_json) {
+    try {
+      const parsed = JSON.parse(metaRow.value_json) as { dateKey?: string };
+      autoBatchSentToday = parsed.dateKey === dateKey;
+    } catch {
+      autoBatchSentToday = false;
+    }
+  }
+
+  const pct = (cur: number, tgt: number) => Math.min(100, Math.round((cur / Math.max(1, tgt)) * 100));
+
+  const milestones: CareerMilestone[] = [
+    {
+      id: 'm1',
+      label: 'M1 · Verified Resume & Tailor Engine',
+      current: 1,
+      target: 1,
+      pct: 100,
+      done: true,
+      detail: 'Sbag_Resume core + ATS PDF + LinkedIn outreach ready',
+    },
+    {
+      id: 'm2',
+      label: 'M2 · First 25 Apps & 10 LinkedIn Referrals',
+      current: submittedTotal,
+      target: 25,
+      pct: pct(submittedTotal, 25),
+      done: submittedTotal >= 25 && linkedinTotal >= 10,
+      detail: `${submittedTotal}/25 apps · ${linkedinTotal}/10 LinkedIn connects`,
+    },
+    {
+      id: 'm3',
+      label: 'M3 · 60 Apps & Recruiter Screen Traction',
+      current: submittedTotal,
+      target: 60,
+      pct: pct(submittedTotal, 60),
+      done: submittedTotal >= 60 && interviewsTotal >= 2,
+      detail: `${submittedTotal}/60 apps · ${interviewsTotal} interview/offer stage`,
+    },
+    {
+      id: 'm4',
+      label: 'M4 · 120 Apps -> 12+ LPA Offer',
+      current: submittedTotal,
+      target: 120,
+      pct: offersTotal > 0 ? 100 : pct(submittedTotal, 120),
+      done: offersTotal > 0,
+      detail: offersTotal > 0 ? `${offersTotal} offer(s) logged!` : `${submittedTotal}/120 apps · ${offersTotal} offers`,
+    },
+  ];
+
+  return {
+    dateKey,
+    appsToday,
+    appsTarget: 20,
+    linkedinToday,
+    linkedinTarget: 5,
+    readyPacketsCount,
+    autoBatchSentToday,
+    submittedTotal,
+    linkedinTotal,
+    interviewsTotal,
+    offersTotal,
+    milestones,
+  };
+}
+
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
@@ -938,7 +1110,8 @@ export async function sendCareerPacketsEmail(
             <strong style="color:#111827;">${escapeHtml(p.company)}</strong><br/>
             <span style="color:#4b5563;">${escapeHtml(p.role)}</span><br/>
             <span style="font-size:11px;color:#6b7280;">${escapeHtml(p.location)} · ${escapeHtml(TRACK_LABELS[p.track])} · <em>${escapeHtml(p.postingTiming)}</em></span><br/>
-            <span style="font-size:11px;color:#0f766e;"><strong>Strategy:</strong> ${escapeHtml(p.bestStrategy)}</span>
+            <span style="font-size:11px;color:#0f766e;"><strong>Strategy:</strong> ${escapeHtml(p.bestStrategy)}</span><br/>
+            <span style="font-size:11px;color:#475569;"><strong>LinkedIn Note (&lt;300c):</strong> ${escapeHtml(p.linkedin.connectionNote)}</span>
           </td>
           <td style="padding:10px 8px;font-size:13px;white-space:nowrap;">
             <strong>${p.atsScore}% ATS</strong><br/>
@@ -946,7 +1119,9 @@ export async function sendCareerPacketsEmail(
           </td>
           <td style="padding:10px 8px;font-size:12px;">
             <a href="${escapeHtml(pdfUrl)}" style="display:inline-block;margin-bottom:4px;color:#0f766e;font-weight:600;">Download Tailored PDF</a><br/>
-            ${p.url ? `<a href="${escapeHtml(p.url)}" style="color:#2563eb;">Open Job Posting</a>` : '<span style="color:#9ca3af;">Manual JD</span>'}
+            ${p.url ? `<a href="${escapeHtml(p.url)}" style="display:inline-block;margin-bottom:4px;color:#2563eb;">Open Job Posting</a><br/>` : '<span style="color:#9ca3af;">Manual JD</span><br/>'}
+            <a href="${escapeHtml(p.linkedin.hiringManagersUrl)}" style="display:inline-block;margin-bottom:2px;color:#0a66c2;">LinkedIn Managers</a> ·
+            <a href="${escapeHtml(p.linkedin.recruitersAndPeersUrl)}" style="color:#0a66c2;">Recruiters/Peers</a>
           </td>
         </tr>
       `;
@@ -986,7 +1161,7 @@ export async function sendCareerPacketsEmail(
     '',
     ...packets.map((p, i) => {
       const pdfUrl = viraAppUrl(`/api/career/resume-pdf?packetId=${encodeURIComponent(p.id)}`);
-      return `${i + 1}. ${p.company} - ${p.role} (${p.atsScore}% ATS | ${p.postingTiming} | ${p.status})\n   Strategy: ${p.bestStrategy}\n   Job: ${p.url || 'Manual JD'}\n   PDF: ${pdfUrl}`;
+      return `${i + 1}. ${p.company} - ${p.role} (${p.atsScore}% ATS | ${p.postingTiming} | ${p.status})\n   Strategy: ${p.bestStrategy}\n   Job: ${p.url || 'Manual JD'}\n   PDF: ${pdfUrl}\n   LinkedIn Managers: ${p.linkedin.hiringManagersUrl}\n   LinkedIn Recruiters: ${p.linkedin.recruitersAndPeersUrl}\n   Connect Note: ${p.linkedin.connectionNote}`;
     }),
     '',
     `Career Dashboard: ${careerUrl}`,
@@ -1090,5 +1265,80 @@ export async function prepareBatchPacketsAndEmail(options?: {
     distinctCompanies,
     packets,
     emailResult,
+  };
+}
+
+/**
+ * Automated daily 08:30+ AM IST cron hook: refreshes stale radar, builds 20 fresh
+ * tailored packets + LinkedIn targets, saves DB history, and emails once per IST day.
+ */
+export async function dispatchDailyCareerDigestCron(
+  now = new Date(),
+  options?: { allowAi?: boolean; limit?: number },
+): Promise<{
+  skipped: boolean;
+  reason?: string;
+  dateKey: string;
+  preparedCount?: number;
+  emailSent?: boolean;
+}> {
+  const dateKey = istTodayKey(now);
+  if (istTimeMinutes(now) < 8 * 60 + 30) {
+    return { skipped: true, reason: 'before_0830_ist', dateKey };
+  }
+
+  await ensureTailorTables();
+  const db = await getSchedulerDb();
+  await getCareerJobRadar(false).catch(() => null);
+
+  const metaRow = await db
+    .prepare("SELECT value_json FROM career_job_meta WHERE key = 'daily_digest_last_date'")
+    .get<{ value_json: string }>()
+    .catch(() => undefined);
+
+  if (metaRow?.value_json) {
+    try {
+      const parsed = JSON.parse(metaRow.value_json) as { dateKey?: string };
+      if (parsed.dateKey === dateKey) {
+        return { skipped: true, reason: 'already_sent_today', dateKey };
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  if (await isCareerJobRadarStale(4).catch(() => true)) {
+    await refreshCareerJobRadar().catch(() => null);
+  }
+
+  const batch = await prepareBatchPacketsAndEmail({
+    limit: options?.limit ?? 20,
+    sendEmail: true,
+    allowAi: options?.allowAi ?? true,
+  });
+
+  if (batch.emailResult?.sent) {
+    await db
+      .prepare(`
+        INSERT INTO career_job_meta (key, value_json, updated_at)
+        VALUES ('daily_digest_last_date', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+      `)
+      .run(
+        JSON.stringify({
+          dateKey,
+          sentAt: now.toISOString(),
+          preparedCount: batch.preparedCount,
+          distinctCompanies: batch.distinctCompanies,
+        }),
+        now.toISOString(),
+      );
+  }
+
+  return {
+    skipped: false,
+    dateKey,
+    preparedCount: batch.preparedCount,
+    emailSent: Boolean(batch.emailResult?.sent),
   };
 }

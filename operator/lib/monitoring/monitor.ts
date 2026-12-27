@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { callOpenAI } from '@/lib/ai/openai';
 import { isCareerJobRadarStale, refreshCareerJobRadar } from '@/lib/career/jobRadar';
+import { dispatchDailyCareerDigestCron } from '@/lib/career/tailor';
 import { getCareerRoadmap, type CareerLogEntry } from '@/lib/careerRoadmap';
 import { getFinanceData } from '@/lib/financeData';
 import { getGymOsSnapshot } from '@/lib/gym/db';
@@ -274,6 +275,15 @@ export async function runBackgroundIntelSweep(now = new Date()): Promise<{
   try {
     if (await isCareerJobRadarStale(4)) {
       await refreshCareerJobRadar();
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    const careerDigest = await dispatchDailyCareerDigestCron(now);
+    if (!careerDigest.skipped && careerDigest.emailSent) {
+      alertsCreated += 1;
     }
   } catch {
     // non-fatal
