@@ -19,7 +19,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@react-email/components": "^1.0.12",
     "@react-email/render": "^2.0.9",
-    "@tursodatabase/serverless": "^1.4.0",
+    "@tursodatabase/serverless": "^1.4.1",
     "@vercel/blob": "^2.8.0",
     "ai": "^7.0.184",
     "better-sqlite3": "^12.11.1",
